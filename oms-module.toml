@@ -1,0 +1,60 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-xai"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "xAI Grok API provider (Slot 1, regional endpoints, Chat Completions & Responses dialects, Live Search citations, 6-identity x-grok-conv-id isolation)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "regional_endpoints",
+    "responses_dialect",
+    "live_search_citations",
+    "cache_routing_isolation",
+    "replay_attachments",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.x.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://us-east-1.api.x.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://eu-west-1.api.x.ai"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "xai-api-key"
+destination_origin = "https://api.x.ai"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "xai-api-key"
+destination_origin = "https://us-east-1.api.x.ai"
+operation = "http_bearer_auth"
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "xai-api-key"
+destination_origin = "https://eu-west-1.api.x.ai"
+operation = "http_bearer_auth"

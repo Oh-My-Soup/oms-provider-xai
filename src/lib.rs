@@ -1,0 +1,55 @@
+//! `oms-provider-xai` — xAI Grok API Provider for OMS v2 (Slot 1,
+//! RFC-0001 v5 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
+//!
+//! # Key Guarantees
+//! - `#![forbid(unsafe_code)]`
+//! - **Regional Endpoint Resolution**: Supports `Default` (`https://api.x.ai/v1`),
+//!   `UsEast1` (`https://us-east-1.api.x.ai/v1`), `EuWest1` (`https://eu-west-1.api.x.ai/v1`),
+//!   and validated `Custom` base URLs, faithfully matching upstream `xai-base-url.ts`
+//!   (including preventing official `xai-oauth` credentials from being redirected by `XAI_BASE_URL`).
+//! - **Dual Wire Dialects**: Supports both `/v1/chat/completions` and `/v1/responses`.
+//! - **RFC-0001 6-Identity Separation**: Emits `x-grok-conv-id` strictly and exclusively
+//!   from `ProviderRequestPlan::cache_routing_key` (never deriving it from `SecretHandleId`
+//!   or merging credentials/continuations across distinct `AuthorizationDomain`s).
+//! - **Brokered HTTP & Credential Isolation (`R19`, `B5`)**: Uses exclusively
+//!   [`oms_sdk::HttpCredentialBroker`] + opaque [`oms_contracts::SecretHandleId`]
+//!   with redacted `Debug` output and [`oms_contracts::RedirectPolicy::DenyAll`] by default.
+//! - **Chunk-Safe Multi-Byte UTF-8 SSE Streaming & B4 Correlation**: Streams
+//!   `delta.reasoning_content`, `delta.content`, chunked `delta.tool_calls`, Live Search
+//!   `citations` (committed into durable `ReplayAttachment` metadata), and
+//!   `cached_tokens` / `reasoning_tokens` while rejecting duplicate/empty native call IDs
+//!   fail-closed.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod encode;
+pub mod error;
+pub mod parse;
+pub mod provider;
+
+pub use config::{
+    resolve_xai_base_url, resolve_xai_endpoint, AtomicEpochProvider, Clock, EpochProvider,
+    EpochSnapshot, FixedClock, LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator,
+    StaticEpochProvider, SystemClock, XaiApiDialect, XaiAuthMode, XaiConfig, XaiReasoningEffort,
+    XaiRegion, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
+    DEFAULT_TIMEOUT_MS, PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION,
+    XAI_CHAT_COMPLETIONS_API_FAMILY, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL,
+    XAI_EU_WEST_1_BASE_URL, XAI_RESPONSES_API_FAMILY, XAI_US_EAST_1_BASE_URL,
+};
+pub use encode::{
+    build_xai_headers, compute_projection_digest, effective_model, encode_chat_tool_descriptor,
+    encode_responses_tool_descriptor, encode_tool_outcome, encode_xai_request,
+    encode_xai_request_with_options, validate_authorization_domain, ContributionResolver,
+    EncodeOptions, EncodedXaiRequest, FallbackReason, InMemoryContributionResolver,
+    RequestReplayStrategy,
+};
+pub use error::{MalformedCorrelationKind, XaiError};
+pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
+pub use oms_sdk::Provider as ModelProvider;
+pub use parse::{
+    is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks, parse_xai_stream,
+    ParseContext, SseFrame, ThinkingCallback, Utf8SseDecoder, XaiCallCorrelation,
+    XaiReplayPayload, XaiTurnOutcome,
+};
+pub use provider::XaiProvider;
