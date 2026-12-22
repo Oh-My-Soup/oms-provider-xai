@@ -33,6 +33,7 @@ use crate::{
         ParseContext, ThinkingCallback, XaiTurnOutcome, extract_error_fields, is_sse_response,
         parse_xai_body, parse_xai_stream,
     },
+    scrub::scrub_raw_body_excerpt,
 };
 
 /// xAI Grok streaming provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
@@ -502,31 +503,16 @@ fn estimate_plan_token_cost(config: &XaiConfig, plan: &ProviderRequestPlan) -> u
 }
 
 fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = val.get("error") {
-            let (code, msg) = extract_error_fields(Some(err), "");
-            if !msg.is_empty() {
-                return (code, truncate_utf8(&msg, 512));
+    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
+    if body.len() <= MAX_JSON_ERROR_BYTES {
+        if let Ok(val) = serde_json::from_slice::<Value>(body) {
+            if let Some(err) = val.get("error") {
+                let (code, msg) = extract_error_fields(Some(err), "");
+                if !msg.is_empty() {
+                    return (code, msg);
+                }
             }
         }
     }
-    let text = String::from_utf8_lossy(body);
-    (None, truncate_utf8(text.trim(), 512))
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    #[expect(
-        clippy::string_slice,
-        reason = "`end` was walked back to a char boundary above"
-    )]
-    let mut out = text[..end].to_owned();
-    out.push_str("...");
-    out
+    (None, scrub_raw_body_excerpt(body))
 }

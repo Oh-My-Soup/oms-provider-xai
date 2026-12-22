@@ -17,8 +17,11 @@
 //! - **Chunk-Safe Multi-Byte UTF-8 SSE Streaming & B4 Correlation**: Streams
 //!   `delta.reasoning_content`, `delta.content`, chunked `delta.tool_calls`, Live Search
 //!   `citations` (committed into durable `ReplayAttachment` metadata), and
-//!   `cached_tokens` / `reasoning_tokens` while rejecting duplicate/empty native call IDs
-//!   fail-closed.
+//!   `cached_tokens` / `reasoning_tokens` while rejecting duplicate/conflicting/empty native
+//!   call IDs fail-closed.
+//! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls,
+//!   replay attachments or continuation.
+//! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +30,7 @@ pub mod encode;
 pub mod error;
 pub mod parse;
 pub mod provider;
+mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,

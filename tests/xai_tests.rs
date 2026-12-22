@@ -12,22 +12,25 @@ use std::{
     },
 };
 
+use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
-    ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest,
-    ModuleTransport, MountMode, NetworkProtocol, PromptCacheRoutingKey, ProviderAccountAffinity,
-    ProviderEvent, ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId,
-    SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolDescriptor, ToolOutcome,
-    ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, HttpBrokerRequest,
+    HttpBrokerResponse, MessageRole, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol,
+    PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, ReplayMode, RunId, SchedulingClass, SecretHandleId,
+    SessionId, SpeculationClass, ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock,
+    TrustClass, TurnId,
 };
 use oms_provider_xai::{
     FallbackReason, FixedClock, LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator,
     MalformedCorrelationKind, ModelProvider, PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext,
     RequestReplayStrategy, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
     XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiAuthMode, XaiConfig, XaiError, XaiProvider,
-    XaiReasoningEffort, XaiRegion, encode_xai_request, parse_xai_sse_chunks, resolve_xai_base_url,
-    resolve_xai_endpoint,
+    XaiReasoningEffort, XaiRegion, XaiTurnOutcome, encode_xai_request, is_sse_response,
+    parse_xai_body, parse_xai_sse_chunks, resolve_xai_base_url, resolve_xai_endpoint,
 };
+use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -1268,4 +1271,654 @@ async fn multibyte_utf8_split_across_sse_chunks_and_oms_module_toml_validation()
     let provider = XaiProvider::new(config, broker).expect("provider");
     assert_eq!(provider.provider_id(), PROVIDER_ID);
     assert_eq!(provider.provider_id(), "xai");
+}
+
+// ============================================================================
+// Shared fixtures for the parser and error text tests below
+// ============================================================================
+
+/// Broker that answers every request with one canned response.
+struct CannedBroker {
+    status: u16,
+    body: Vec<u8>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for CannedBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Ok(HttpBrokerResponse {
+            status: self.status,
+            headers: BTreeMap::new(),
+            body: self.body.clone(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+fn canned_config() -> XaiConfig {
+    XaiConfig::new(
+        XaiRegion::Default,
+        "grok-3",
+        ProviderAccountAffinity::new("acct-canned").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+}
+
+fn canned_provider(status: u16, body: &[u8]) -> XaiProvider {
+    let broker = CannedBroker {
+        status,
+        body: body.to_vec(),
+    };
+    XaiProvider::new(canned_config(), Arc::new(broker)).expect("provider")
+}
+
+fn parse_ctx(dialect: XaiApiDialect) -> ParseContext {
+    let domain = AuthorizationDomain::new("domain-parser").expect("domain");
+    ParseContext {
+        dialect,
+        connection_epoch: ConnectionEpoch::initial(),
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"parser-tests"),
+        compatibility_key: canned_config()
+            .with_dialect(dialect)
+            .compatibility_key_for(&domain)
+            .expect("compatibility key"),
+        authorization_domain: domain,
+        now_unix_ms: 1_700_300_000_000,
+        continuation_ttl_ms: None,
+    }
+}
+
+fn sse_body(frames: &[Value]) -> String {
+    let mut body = String::new();
+    for frame in frames {
+        body.push_str("data: ");
+        body.push_str(&frame.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+/// One chat chunk whose delta holds a single `tool_calls` entry.
+fn tool_chunk(tool_call: &Value) -> Value {
+    json!({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {"tool_calls": [tool_call]}}]})
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+async fn parse_frames(
+    dialect: XaiApiDialect,
+    frames: &[Value],
+) -> (Result<XaiTurnOutcome, XaiError>, Vec<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_xai_sse_chunks(
+        [sse_body(frames).as_bytes()],
+        &parse_ctx(dialect),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+        None,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+async fn parse_json(
+    dialect: XaiApiDialect,
+    body: &Value,
+) -> (Result<XaiTurnOutcome, XaiError>, Vec<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_xai_body(
+        body.to_string().as_bytes(),
+        &parse_ctx(dialect),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+        None,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+fn assert_isolated_turn(
+    outcome: &XaiTurnOutcome,
+    events: &[ProviderEvent],
+    expected: ProviderFinishReason,
+    expected_message: &str,
+) {
+    assert_eq!(outcome.turn.finish_reason, expected);
+    assert_eq!(
+        outcome.turn.tool_calls,
+        [] as [oms_contracts::ToolCallSpec; 0]
+    );
+    assert_eq!(outcome.turn.assistant_content, [] as [ContentBlock; 0]);
+    assert_eq!(
+        outcome.turn.replay_attachments,
+        [] as [oms_contracts::ReplayAttachment; 0]
+    );
+    assert!(outcome.turn.continuation.is_none());
+    assert!(outcome.replay_payload.is_none());
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_)
+            | ProviderEvent::ReplayAttachmentProduced(_)
+            | ProviderEvent::ContinuationUpdated(_)
+    )));
+    let diagnostics: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::RefusalDiagnostic { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "expected one refusal diagnostic");
+    assert!(
+        diagnostics[0].contains(expected_message),
+        "unexpected refusal message: {}",
+        diagnostics[0]
+    );
+}
+
+fn assert_no_tool_proposal(events: &[ProviderEvent]) {
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+}
+
+// ============================================================================
+// Test 9: Refusal and `content_filter` suppress tool calls in both dialects
+// ============================================================================
+
+#[tokio::test]
+async fn chat_refusal_and_content_filter_suppress_tool_calls() {
+    let tool_call = json!({
+        "index": 0,
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"}
+    });
+
+    // Streamed tool call followed by a refusal.
+    let (refused, refused_events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            json!({"id": "chatcmpl-1", "choices": [{"index": 0, "delta": {"content": "Partial"}}]}),
+            tool_chunk(&tool_call),
+            json!({
+                "id": "chatcmpl-1",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"refusal": "Cannot look that up."},
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 9}
+            }),
+        ],
+    )
+    .await;
+    let refused = refused.expect("a refused turn completes");
+    assert_isolated_turn(
+        &refused,
+        &refused_events,
+        ProviderFinishReason::Refusal,
+        "Cannot look that up.",
+    );
+    assert_eq!(refused.turn.usage.input_tokens, 20);
+
+    // Streamed tool call in a turn that ended with `content_filter`.
+    let (filtered, filtered_events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            tool_chunk(&tool_call),
+            json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]
+            }),
+        ],
+    )
+    .await;
+    assert_isolated_turn(
+        &filtered.expect("a filtered turn completes"),
+        &filtered_events,
+        ProviderFinishReason::ContentFilter,
+        "content_filter",
+    );
+
+    // Non-streaming bodies with a tool call and a refusal, as a field and as a content part.
+    for message in [
+        json!({"refusal": "Policy prohibits this call.", "tool_calls": [tool_call]}),
+        json!({
+            "content": [{"type": "refusal", "refusal": "Policy prohibits this call."}],
+            "tool_calls": [tool_call]
+        }),
+    ] {
+        let (outcome, events) = parse_json(
+            XaiApiDialect::ChatCompletions,
+            &json!({
+                "id": "chatcmpl-json",
+                "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}]
+            }),
+        )
+        .await;
+        assert_isolated_turn(
+            &outcome.expect("a refused JSON body completes"),
+            &events,
+            ProviderFinishReason::Refusal,
+            "Policy prohibits this call.",
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_refusal_and_content_filter_suppress_tool_calls() {
+    let created = json!({"type": "response.created", "response": {"id": "resp_1"}});
+    let tool_item = json!({
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "get_weather",
+        "arguments": "{\"city\":\"NYC\"}"
+    });
+    let refusal_item = json!({
+        "id": "msg_1",
+        "type": "message",
+        "content": [{"type": "refusal", "refusal": "Refused due to safety policy."}]
+    });
+    let tool_done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": tool_item
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_1",
+            "status": "completed",
+            "output": [tool_item],
+            "usage": {"input_tokens": 10, "output_tokens": 8}
+        }
+    });
+
+    // The refusal arrives as deltas plus a done event, as a done event only, or only inside
+    // the final response object.
+    let refusal_done =
+        json!({"type": "response.refusal.done", "refusal": "Refused due to safety policy."});
+    for frames in [
+        vec![
+            created.clone(),
+            tool_done.clone(),
+            json!({"type": "response.refusal.delta", "delta": "Refused due to safety policy."}),
+            refusal_done.clone(),
+            completed.clone(),
+        ],
+        vec![
+            created.clone(),
+            tool_done.clone(),
+            refusal_done,
+            completed.clone(),
+        ],
+        vec![
+            created.clone(),
+            tool_done.clone(),
+            json!({
+                "type": "response.completed",
+                "response": {"id": "resp_1", "output": [tool_item, refusal_item]}
+            }),
+        ],
+    ] {
+        let (outcome, events) = parse_frames(XaiApiDialect::Responses, &frames).await;
+        assert_isolated_turn(
+            &outcome.expect("a refused turn completes"),
+            &events,
+            ProviderFinishReason::Refusal,
+            "Refused due to safety policy.",
+        );
+    }
+
+    // `incomplete_details.reason` is `content_filter`.
+    let filtered_response = json!({
+        "id": "resp_1",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "content_filter"},
+        "output": [tool_item]
+    });
+    let (filtered, events) = parse_frames(
+        XaiApiDialect::Responses,
+        &[
+            created.clone(),
+            tool_done,
+            json!({"type": "response.incomplete", "response": filtered_response}),
+        ],
+    )
+    .await;
+    assert_isolated_turn(
+        &filtered.expect("a filtered turn completes"),
+        &events,
+        ProviderFinishReason::ContentFilter,
+        "content_filter",
+    );
+
+    // The same turns as non-streaming bodies.
+    let (filtered, events) = parse_json(XaiApiDialect::Responses, &filtered_response).await;
+    assert_isolated_turn(
+        &filtered.expect("a filtered JSON body completes"),
+        &events,
+        ProviderFinishReason::ContentFilter,
+        "content_filter",
+    );
+    let (refused, events) = parse_json(
+        XaiApiDialect::Responses,
+        &json!({"id": "resp_1", "status": "completed", "output": [refusal_item, tool_item]}),
+    )
+    .await;
+    assert_isolated_turn(
+        &refused.expect("a refused JSON body completes"),
+        &events,
+        ProviderFinishReason::Refusal,
+        "Refused due to safety policy.",
+    );
+
+    // Any other incomplete reason is still a length stop.
+    let (truncated, _events) = parse_frames(
+        XaiApiDialect::Responses,
+        &[
+            created,
+            json!({"type": "response.output_text.delta", "delta": "Cut off"}),
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp_1",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"}
+                }
+            }),
+        ],
+    )
+    .await;
+    let truncated = truncated.expect("a truncated turn completes");
+    assert_eq!(truncated.turn.finish_reason, ProviderFinishReason::Length);
+    assert_eq!(truncated.turn.assistant_content.len(), 1);
+}
+
+// ============================================================================
+// Test 10: Conflicting tool call ids and streamed tool names
+// ============================================================================
+
+#[tokio::test]
+async fn conflicting_tool_call_id_is_rejected() {
+    let chat_frames = [
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_first",
+            "function": {"name": "get_weather", "arguments": "{\"city\":"}
+        })),
+        tool_chunk(&json!({
+            "index": 0,
+            "id": "call_second",
+            "function": {"arguments": "\"NYC\"}"}
+        })),
+    ];
+    let responses_frames = [
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"id": "fc_1", "type": "function_call", "call_id": "call_first", "name": "get_weather", "arguments": ""}
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"id": "fc_1", "type": "function_call", "call_id": "call_second", "name": "get_weather", "arguments": "{}"}
+        }),
+    ];
+
+    for (dialect, frames) in [
+        (XaiApiDialect::ChatCompletions, chat_frames),
+        (XaiApiDialect::Responses, responses_frames),
+    ] {
+        let (result, events) = parse_frames(dialect, &frames).await;
+        let err = result.expect_err("conflicting ids must be rejected");
+        assert!(
+            matches!(
+                &err,
+                XaiError::MalformedNativeCorrelation {
+                    kind: MalformedCorrelationKind::ConflictingCallId,
+                    native_call_id: Some(id),
+                    ..
+                } if id == "call_second"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(err.to_string().contains("conflicting_call_id"));
+        assert_no_tool_proposal(&events);
+    }
+}
+
+#[tokio::test]
+async fn streamed_tool_name_keeps_repeated_fragments() {
+    // Repeated fragments are part of the name.
+    let (result, _events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            tool_chunk(&json!({"index": 0, "id": "call_aa", "function": {"name": "a"}})),
+            tool_chunk(&json!({"index": 0, "function": {"name": "a"}})),
+            tool_chunk(&json!({"index": 0, "function": {"name": "_tool", "arguments": "{}"}})),
+            tool_chunk(&json!({"index": 1, "id": "call_dd", "function": {"name": "d"}})),
+            tool_chunk(&json!({"index": 1, "function": {"name": "d", "arguments": "{}"}})),
+        ],
+    )
+    .await;
+    let calls = result.expect("fragmented names parse").turn.tool_calls;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].tool_name, "aa_tool");
+    assert_eq!(calls[1].tool_name, "dd");
+
+    // A server that repeats the id and full name does not double the name.
+    let (result, _events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            tool_chunk(&json!({
+                "index": 0,
+                "id": "call_rep",
+                "function": {"name": "get_weather", "arguments": "{\"city\":"}
+            })),
+            tool_chunk(&json!({
+                "index": 0,
+                "id": "call_rep",
+                "function": {"name": "get_weather", "arguments": "\"NYC\"}"}
+            })),
+        ],
+    )
+    .await;
+    let calls = result.expect("a repeated header parses").turn.tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "get_weather");
+    assert_eq!(calls[0].arguments_json, json!({"city": "NYC"}));
+}
+
+// ============================================================================
+// Test 11: Upstream error text is scrubbed and size limited
+// ============================================================================
+
+/// Error message whose key crosses the 512-byte limit, so truncating first would leak its start.
+fn message_with_key_at_limit() -> String {
+    format!("{} xai-leaked{}", "x".repeat(490), "a".repeat(64))
+}
+
+fn assert_scrubbed(text: &str) {
+    for secret in [
+        "sk-or-v1-",
+        "xai-leaked",
+        "tok_secret",
+        "raw_key_xyz",
+        "my_api_key_42",
+        "AIzaLeaked",
+    ] {
+        assert!(!text.contains(secret), "leaked `{secret}` in: {text}");
+    }
+    assert!(text.contains("[REDACTED]"), "nothing scrubbed in: {text}");
+}
+
+async fn http_error(status: u16, body: &[u8]) -> (Option<String>, String) {
+    let plan = mk_plan(
+        1,
+        "grok-3",
+        "domain-errors",
+        None,
+        vec![mk_msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx, _rx) = mpsc::channel(8);
+    let err = canned_provider(status, body)
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect_err("an HTTP error must fail the turn");
+    match err {
+        XaiError::HttpStatus {
+            provider_code,
+            body_excerpt,
+            ..
+        } => (provider_code, body_excerpt),
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn http_error_excerpt_is_scrubbed_and_bounded() {
+    let body = json!({"error": {
+        "code": "invalid_api_key",
+        "message": "Incorrect API key provided: xai-leaked999-0123456789. Rejected Bearer tok_secret_abc, x-api-key: raw_key_xyz, api_key=my_api_key_42 and sk-or-v1-secret."
+    }})
+    .to_string();
+    let (code, excerpt) = http_error(401, body.as_bytes()).await;
+    assert_eq!(code.as_deref(), Some("invalid_api_key"));
+    assert_scrubbed(&excerpt);
+    assert!(excerpt.contains("Incorrect API key provided: [REDACTED]."));
+    assert!(excerpt.contains("Bearer [REDACTED]"));
+    assert!(excerpt.contains("x-api-key: [REDACTED]"));
+    assert!(excerpt.contains("api_key=[REDACTED]"));
+
+    let (_, excerpt) = http_error(
+        403,
+        b"Upstream rejected Bearer tok_secret_abc and AIzaLeaked333, task-123",
+    )
+    .await;
+    assert_scrubbed(&excerpt);
+    assert!(excerpt.contains("task-123"));
+
+    let message = message_with_key_at_limit();
+    let body =
+        json!({"error": {"code": "xai-leaked-in-error-code", "message": message}}).to_string();
+    let (code, excerpt) = http_error(401, body.as_bytes()).await;
+    assert_eq!(code.as_deref(), Some("[REDACTED]"));
+    assert_scrubbed(&excerpt);
+    let (_, excerpt) = http_error(502, message.as_bytes()).await;
+    assert_scrubbed(&excerpt);
+
+    let (_, excerpt) = http_error(502, "é".repeat(200_000).as_bytes()).await;
+    assert!(excerpt.len() <= 515, "excerpt is {} bytes", excerpt.len());
+}
+
+#[tokio::test]
+async fn key_without_a_known_pattern_is_not_cut_in_half() {
+    let message = format!("{}opaquecrossingthelimitsecretvalue tail", "x ".repeat(250));
+    let expected = format!("{}...", "x ".repeat(250));
+    let body = json!({"error": {"message": message}}).to_string();
+    assert_eq!(http_error(401, body.as_bytes()).await.1, expected);
+    assert_eq!(http_error(502, message.as_bytes()).await.1, expected);
+}
+
+#[tokio::test]
+async fn in_band_errors_are_scrubbed_and_bounded() {
+    let message = message_with_key_at_limit();
+    let error = json!({"code": "Bearer tok_secret_code", "message": message});
+    for (dialect, frame) in [
+        (XaiApiDialect::ChatCompletions, json!({"error": error})),
+        (XaiApiDialect::ChatCompletions, json!({"error": message})),
+        (
+            XaiApiDialect::Responses,
+            json!({"type": "error", "error": error}),
+        ),
+        (
+            XaiApiDialect::Responses,
+            json!({"type": "response.failed", "response": {"error": error}}),
+        ),
+    ] {
+        let (result, _events) = parse_frames(dialect, &[frame]).await;
+        match result.expect_err("an in-band error must fail the turn") {
+            XaiError::ProviderError { code, message } => {
+                assert_scrubbed(&message);
+                assert!(message.len() <= 515);
+                assert!(code.is_none_or(|code| code == "Bearer [REDACTED]"));
+            }
+            other => panic!("expected ProviderError, got {other:?}"),
+        }
+    }
+
+    let long = json!({"error": {"code": "c".repeat(9_000), "message": "m ".repeat(9_000)}});
+    let (result, _events) = parse_frames(XaiApiDialect::ChatCompletions, &[long]).await;
+    match result.expect_err("an in-band error must fail the turn") {
+        XaiError::ProviderError { code, message } => {
+            assert!(code.expect("code").len() <= 131);
+            assert!(message.len() <= 515);
+        }
+        other => panic!("expected ProviderError, got {other:?}"),
+    }
+
+    // Upstream tool names and ids quoted in parse errors.
+    let (result, _events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[tool_chunk(&json!({
+            "index": 0,
+            "id": "call_1",
+            "function": {"name": "xai-leaked-as-tool-name", "arguments": "{bad"}
+        }))],
+    )
+    .await;
+    let err = result.expect_err("invalid arguments must fail the turn");
+    assert_scrubbed(&format!("{err} | {err:?}"));
+
+    let (result, _events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            tool_chunk(
+                &json!({"index": 0, "id": "xai-leaked-duplicate-id", "function": {"name": "a"}}),
+            ),
+            tool_chunk(
+                &json!({"index": 1, "id": "xai-leaked-duplicate-id", "function": {"name": "b"}}),
+            ),
+        ],
+    )
+    .await;
+    let err = result.expect_err("duplicate ids must fail the turn");
+    assert_scrubbed(&format!("{err} | {err:?}"));
+}
+
+// ============================================================================
+// Test 12: SSE detection does not depend on the body being valid UTF-8
+// ============================================================================
+
+#[test]
+fn sse_detection_accepts_invalid_utf8() {
+    let no_headers = BTreeMap::new();
+    assert!(is_sse_response(&no_headers, b"data: {}\n\n\xff"));
+    assert!(is_sse_response(&no_headers, b"\r\n: ping\n\n\xff"));
+    assert!(!is_sse_response(&no_headers, b" {\"id\":\"\xff\"}"));
 }

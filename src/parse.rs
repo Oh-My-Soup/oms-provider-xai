@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID, XaiApiDialect},
     error::{MalformedCorrelationKind, XaiError},
+    scrub::{scrub_error_label, scrub_error_message},
 };
 
 /// Optional callback invoked with live reasoning deltas (`delta.reasoning_content` /
@@ -97,11 +98,9 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    !trimmed.starts_with('{')
-        && (trimmed.starts_with("event:")
-            || trimmed.starts_with("data:")
-            || trimmed.starts_with(':'))
+    let rest = body.trim_ascii_start();
+    !rest.starts_with(b"{")
+        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 // ============================================================================
@@ -302,6 +301,37 @@ impl XaiStreamAccumulator {
         let trimmed = url.trim();
         if !trimmed.is_empty() && !self.citations.iter().any(|existing| existing == trimmed) {
             self.citations.push(trimmed.to_owned());
+        }
+    }
+
+    /// Record a `refusal` content part. The same part arrives again in the final response
+    /// object, so the text is kept only when none was collected yet.
+    fn ingest_refusal_part(&mut self, part: &Value) {
+        if part.get("type").and_then(Value::as_str) != Some("refusal") {
+            return;
+        }
+        self.had_refusal = true;
+        if self.refusal_buf.is_empty() {
+            if let Some(refusal) = part
+                .get("refusal")
+                .or_else(|| part.get("text"))
+                .and_then(Value::as_str)
+            {
+                self.refusal_buf.push_str(refusal);
+            }
+        }
+    }
+
+    /// Map an incomplete Responses object to the Chat Completions finish reason names.
+    fn ingest_incomplete_reason(&mut self, response: &Value, is_incomplete_event: bool) {
+        let status = response.get("status").and_then(Value::as_str);
+        let reason = response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str);
+        if reason == Some("content_filter") || status == Some("content_filter") {
+            self.finish_reason_raw = Some("content_filter".to_owned());
+        } else if is_incomplete_event || status == Some("incomplete") {
+            self.finish_reason_raw = Some("length".to_owned());
         }
     }
 
@@ -604,6 +634,17 @@ async fn ingest_chat_delta(
                         emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
                     }
                 }
+                "refusal" => {
+                    if let Some(refusal) = part
+                        .get("refusal")
+                        .or_else(|| part.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        acc.refusal_buf.push_str(refusal);
+                        acc.had_refusal = true;
+                    }
+                }
                 _ => {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
@@ -644,22 +685,51 @@ async fn ingest_chat_delta(
                 .unwrap_or("");
 
             let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&index) {
-                if existing
+                let existing_id = existing
                     .raw_call_id
                     .as_deref()
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-                {
-                    if let Some(cid) = raw_id.filter(|id| !id.trim().is_empty()) {
-                        existing.raw_call_id = Some(cid);
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let incoming_id = raw_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                match (existing_id, incoming_id) {
+                    (Some(ex), Some(inc)) if ex != inc => {
+                        return Err(XaiError::MalformedNativeCorrelation {
+                            kind: MalformedCorrelationKind::ConflictingCallId,
+                            logical_call_ids: vec![existing.logical_call_id],
+                            native_call_id: Some(scrub_error_label(inc)),
+                            detail: format!(
+                                "streamed tool_calls[{index}] ({}) supplied conflicting native id `{}` (previously `{}`); batch rejected before execution",
+                                existing.logical_call_id,
+                                scrub_error_label(inc),
+                                scrub_error_label(ex)
+                            ),
+                        });
                     }
+                    (None, Some(inc)) => {
+                        existing.raw_call_id = Some(inc.to_owned());
+                    }
+                    _ => {}
                 }
                 if !fn_name.is_empty() {
                     if existing.tool_name.is_empty() {
                         fn_name.clone_into(&mut existing.tool_name);
-                    } else if existing.tool_name != fn_name {
-                        existing.tool_name.push_str(fn_name);
+                    } else {
+                        // Preserve clean streamed name accumulation (including repeated
+                        // single-character or token deltas like `"a"` + `"a"` -> `"aa"`),
+                        // while only skipping an exact repeat of the full name when the
+                        // server re-sent the matching call `id` or arguments have already
+                        // started streaming for a multi-char function name.
+                        let is_redundant_full_name_repeat = existing.tool_name == fn_name
+                            && (incoming_id.is_some()
+                                || (fn_name.len() > 1
+                                    && (!existing.arguments_buf.is_empty()
+                                        || !fn_args_delta.is_empty())));
+                        if !is_redundant_full_name_repeat {
+                            existing.tool_name.push_str(fn_name);
+                        }
                     }
                 }
                 existing.arguments_buf.push_str(fn_args_delta);
@@ -795,6 +865,13 @@ async fn process_responses_sse_frame(
                 }
             }
         }
+        "response.refusal.done" => {
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            acc.had_refusal = true;
+            if let Some(refusal) = payload.get("refusal").and_then(Value::as_str) {
+                refusal.clone_into(&mut acc.refusal_buf);
+            }
+        }
         "response.output_item.added" | "response.output_item.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(item) = payload.get("item") {
@@ -866,6 +943,10 @@ async fn process_responses_sse_frame(
             }
         }
         "response.completed" | "response.incomplete" => {
+            acc.ingest_incomplete_reason(
+                payload.get("response").unwrap_or(&payload),
+                event_type == "response.incomplete",
+            );
             if let Some(resp) = payload.get("response") {
                 if let Some(id) = resp
                     .get("id")
@@ -880,9 +961,6 @@ async fn process_responses_sse_frame(
                 }
                 if let Some(usage) = resp.get("usage").and_then(parse_token_usage) {
                     acc.usage = Some(usage);
-                }
-                if event_type == "response.incomplete" {
-                    acc.finish_reason_raw = Some("length".to_owned());
                 }
                 if let Some(outputs) = resp.get("output").and_then(Value::as_array) {
                     for (i, item) in outputs.iter().enumerate() {
@@ -923,6 +1001,7 @@ async fn ingest_responses_object(
     if let Some(usage) = payload.get("usage").and_then(parse_token_usage) {
         acc.usage = Some(usage);
     }
+    acc.ingest_incomplete_reason(payload, false);
 
     if let Some(outputs) = payload.get("output").and_then(Value::as_array) {
         for (i, item) in outputs.iter().enumerate() {
@@ -931,6 +1010,7 @@ async fn ingest_responses_object(
                 "message" => {
                     if let Some(content) = item.get("content").and_then(Value::as_array) {
                         for part in content {
+                            acc.ingest_refusal_part(part);
                             let pt = part.get("type").and_then(Value::as_str).unwrap_or("");
                             if pt == "output_text" {
                                 if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -1009,6 +1089,7 @@ fn ingest_responses_item(
     if item_type == "message" {
         if let Some(content) = item.get("content").and_then(Value::as_array) {
             for part in content {
+                acc.ingest_refusal_part(part);
                 if let Some(annos) = part.get("annotations").and_then(Value::as_array) {
                     for annotation in annos {
                         if let Some(url) = annotation.get("url").and_then(Value::as_str) {
@@ -1048,11 +1129,33 @@ fn ingest_responses_item(
     }
 
     if let Some(existing) = acc.tool_calls.get_mut(&idx) {
-        if raw_call_id
+        let existing_id = existing
+            .raw_call_id
             .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-        {
-            existing.raw_call_id = raw_call_id;
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let incoming_id = raw_call_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match (existing_id, incoming_id) {
+            (Some(ex), Some(inc)) if ex != inc => {
+                return Err(XaiError::MalformedNativeCorrelation {
+                    kind: MalformedCorrelationKind::ConflictingCallId,
+                    logical_call_ids: vec![existing.logical_call_id],
+                    native_call_id: Some(scrub_error_label(inc)),
+                    detail: format!(
+                        "output_index {idx} ({}) supplied conflicting native call_id `{}` (previously `{}`); batch rejected before execution",
+                        existing.logical_call_id,
+                        scrub_error_label(inc),
+                        scrub_error_label(ex)
+                    ),
+                });
+            }
+            (None, Some(inc)) => {
+                existing.raw_call_id = Some(inc.to_owned());
+            }
+            _ => {}
         }
         if existing.raw_item_id.is_none() {
             existing.raw_item_id = raw_item_id;
@@ -1112,16 +1215,65 @@ async fn finalize_xai_turn(
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<XaiTurnOutcome, XaiError> {
-    if acc.had_refusal && !acc.refusal_buf.is_empty() {
-        let msg = std::mem::take(&mut acc.refusal_buf);
+    let usage = acc.usage.unwrap_or_default();
+    let has_usage = acc.usage.is_some();
+
+    // A turn that ended in refusal or `content_filter` is isolated: it proposes no tool
+    // calls and returns no content, replay attachments or continuation.
+    let is_content_filter = acc.finish_reason_raw.as_deref() == Some("content_filter");
+    let is_refusal = acc.had_refusal || acc.finish_reason_raw.as_deref() == Some("refusal");
+
+    if is_content_filter || is_refusal {
+        let buffered = std::mem::take(&mut acc.refusal_buf);
+        let (provider_code, message) = if is_content_filter {
+            let msg = if buffered.trim().is_empty() {
+                "xAI turn isolated due to content_filter".to_owned()
+            } else {
+                buffered
+            };
+            (Some("content_filter".to_owned()), msg)
+        } else {
+            let msg = if buffered.trim().is_empty() {
+                "xAI turn ended with refusal".to_owned()
+            } else {
+                buffered
+            };
+            (Some("refusal".to_owned()), msg)
+        };
         send_event(
             event_tx,
             ProviderEvent::RefusalDiagnostic {
-                message: msg,
-                provider_code: None,
+                message,
+                provider_code,
             },
         )
         .await?;
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let finish_reason = if is_content_filter {
+            ProviderFinishReason::ContentFilter
+        } else {
+            ProviderFinishReason::Refusal
+        };
+
+        let turn = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content: Vec::new(),
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
+        return Ok(XaiTurnOutcome {
+            turn,
+            citations: acc.citations,
+            replay_payload: None,
+        });
     }
 
     // RFC-0001 B4: Validate the entire tool-call batch BEFORE emitting ANY
@@ -1154,14 +1306,15 @@ async fn finalize_xai_turn(
                 native_call_id: None,
                 detail: format!(
                     "xAI tool_call `{}` ({}) missing native id",
-                    pending.tool_name, pending.logical_call_id
+                    scrub_error_label(&pending.tool_name),
+                    pending.logical_call_id
                 ),
             })?;
         let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
             XaiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
-                native_call_id: Some(native_id_str.to_owned()),
+                native_call_id: Some(scrub_error_label(native_id_str)),
                 detail: format!("invalid native tool_call id: {error}"),
             }
         })?;
@@ -1191,7 +1344,8 @@ async fn finalize_xai_turn(
             serde_json::from_str(raw_args).map_err(|error| {
                 XaiError::MalformedResponse(format!(
                     "invalid JSON arguments for tool `{}` ({}): {error}",
-                    pending.tool_name, pending.logical_call_id
+                    scrub_error_label(&pending.tool_name),
+                    pending.logical_call_id
                 ))
             })?
         };
@@ -1212,8 +1366,7 @@ async fn finalize_xai_turn(
         send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
     }
 
-    let usage = acc.usage.unwrap_or_default();
-    if acc.usage.is_some() {
+    if has_usage {
         send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
     }
 
@@ -1253,12 +1406,8 @@ async fn finalize_xai_turn(
         send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
     }
 
-    let finish_reason = determine_finish_reason(
-        !tool_calls.is_empty(),
-        acc.finish_reason_raw.as_deref(),
-        acc.had_refusal,
-        assistant_content.is_empty(),
-    );
+    let finish_reason =
+        determine_finish_reason(!tool_calls.is_empty(), acc.finish_reason_raw.as_deref());
 
     let turn = ProviderTurnResult {
         response_id: acc.response_id,
@@ -1297,7 +1446,8 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
                 native_call_id: None,
                 detail: format!(
                     "host-owned tool_call `{}` assigned {} has missing or empty native id; batch rejected fail-closed",
-                    pending.tool_name, pending.logical_call_id
+                    scrub_error_label(&pending.tool_name),
+                    pending.logical_call_id
                 ),
             });
         };
@@ -1306,10 +1456,11 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
             return Err(XaiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
-                native_call_id: Some(native_id.to_owned()),
+                native_call_id: Some(scrub_error_label(native_id)),
                 detail: format!(
                     "host-owned tool_call `{}` assigned {} has invalid native id: {err}",
-                    pending.tool_name, pending.logical_call_id
+                    scrub_error_label(&pending.tool_name),
+                    pending.logical_call_id
                 ),
             });
         }
@@ -1329,9 +1480,10 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
                 return Err(XaiError::MalformedNativeCorrelation {
                     kind: MalformedCorrelationKind::DuplicateCallId,
                     logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
+                    native_call_id: Some(scrub_error_label(&native_id)),
                     detail: format!(
-                        "duplicate native tool_call id `{native_id}` across {} host-owned tool calls ({:?}); batch rejected fail-closed",
+                        "duplicate native tool_call id `{}` across {} host-owned tool calls ({:?}); batch rejected fail-closed",
+                        scrub_error_label(&native_id),
                         logical_ids.len(),
                         logical_ids
                     ),
@@ -1419,11 +1571,10 @@ fn build_replay_attachments(
     Ok((vec![attachment], Some(payload)))
 }
 
+/// Map the finish reason of a turn that was neither refused nor content filtered.
 fn determine_finish_reason(
     has_tool_calls: bool,
     raw_finish_reason: Option<&str>,
-    had_refusal: bool,
-    assistant_content_empty: bool,
 ) -> ProviderFinishReason {
     if has_tool_calls {
         return ProviderFinishReason::ToolCalls;
@@ -1432,14 +1583,10 @@ fn determine_finish_reason(
         match fr {
             "tool_calls" | "function_call" => return ProviderFinishReason::ToolCalls,
             "length" | "max_tokens" => return ProviderFinishReason::Length,
-            "content_filter" => return ProviderFinishReason::ContentFilter,
             "cancelled" => return ProviderFinishReason::Cancelled,
             "error" => return ProviderFinishReason::Error,
             _ => {}
         }
-    }
-    if had_refusal && assistant_content_empty {
-        return ProviderFinishReason::Refusal;
     }
     ProviderFinishReason::Stop
 }
@@ -1486,6 +1633,7 @@ pub fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// Read `code` and `message` from an upstream error value, scrubbed and size limited.
 pub(crate) fn extract_error_fields(
     err_val: Option<&Value>,
     default_msg: &str,
@@ -1494,11 +1642,11 @@ pub(crate) fn extract_error_fields(
         return (None, default_msg.to_owned());
     };
     if let Some(text) = val.as_str() {
-        return (None, text.to_owned());
+        return (None, scrub_error_message(text));
     }
     let code = val.get("code").and_then(|raw| {
         raw.as_str()
-            .map(ToOwned::to_owned)
+            .map(scrub_error_label)
             .or_else(|| raw.as_i64().map(|n| n.to_string()))
             .or_else(|| raw.as_u64().map(|n| n.to_string()))
     });
@@ -1506,8 +1654,7 @@ pub(crate) fn extract_error_fields(
         .get("message")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or(default_msg)
-        .to_owned();
+        .map_or_else(|| default_msg.to_owned(), scrub_error_message);
     (code, message)
 }
 
