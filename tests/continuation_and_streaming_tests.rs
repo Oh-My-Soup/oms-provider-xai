@@ -700,3 +700,81 @@ fn a_new_recall_is_sent_after_the_older_history() {
         assert_eq!(sent, expected);
     }
 }
+
+/// Run one turn whose reply is `frames` and then the end of the connection.
+async fn run_frames(
+    dialect: XaiApiDialect,
+    frames: &[Value],
+) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
+    let broker = Arc::new(ScriptedBroker::default());
+    let frames: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    let chunks: Vec<&[u8]> = frames.iter().map(String::as_bytes).collect();
+    broker.respond(200, &chunks);
+    let provider = match dialect {
+        XaiApiDialect::ChatCompletions => provider(&broker),
+        XaiApiDialect::Responses => responses_provider(&broker),
+    };
+    let (sender, mut events) = mpsc::channel(64);
+    let request = plan(1, vec![message(1, MessageRole::User, vec![text("hi")])]);
+    let arguments = provider
+        .stream_turn_typed(request, sender)
+        .await
+        .map(|turn| {
+            turn.tool_calls
+                .into_iter()
+                .map(|call| call.arguments_json)
+                .collect()
+        })
+        .map_err(|error| error.to_string());
+    (arguments, drain(&mut events))
+}
+
+fn chat_call(arguments: &str, finish_reason: Option<&str>) -> Value {
+    json!({"id": "chatcmpl-1", "choices": [{
+        "delta": {"tool_calls": [{
+            "index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": arguments}
+        }]},
+        "finish_reason": finish_reason
+    }]})
+}
+
+fn responses_call(arguments: &str) -> Value {
+    json!({
+        "type": "response.output_item.added", "output_index": 0,
+        "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+            "arguments": arguments
+        }
+    })
+}
+
+fn has_finished(events: &[ProviderEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_too_early_is_an_error() {
+    // The arguments of the call were still to come, so it must not run without any.
+    for (dialect, frame) in [
+        (XaiApiDialect::ChatCompletions, chat_call("", None)),
+        (XaiApiDialect::Responses, responses_call("")),
+    ] {
+        let (result, events) = run_frames(dialect, &[frame]).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("ended before the reply"), "{error}");
+        assert!(!has_finished(&events));
+    }
+
+    // A finish reason is enough. `[DONE]` can be missing.
+    let finished = chat_call("{}", Some("tool_calls"));
+    let (result, _) = run_frames(XaiApiDialect::ChatCompletions, &[finished]).await;
+    assert_eq!(result, Ok(vec![json!({})]));
+}

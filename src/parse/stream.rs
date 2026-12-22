@@ -151,6 +151,7 @@ pub(crate) struct XaiFrameParser<'a> {
     thinking_cb: Option<&'a ThinkingCallback>,
     replay_store: Option<&'a dyn ReplayPayloadStore>,
     acc: XaiStreamAccumulator,
+    is_done: bool,
 }
 
 impl<'a> XaiFrameParser<'a> {
@@ -168,12 +169,13 @@ impl<'a> XaiFrameParser<'a> {
             thinking_cb,
             replay_store,
             acc: XaiStreamAccumulator::default(),
+            is_done: false,
         }
     }
 
     /// Read the next frame. Returns `true` when the reply is complete.
     pub(crate) async fn push(&mut self, frame: &SseFrame<'_>) -> Result<bool, XaiError> {
-        process_sse_frame(
+        self.is_done = process_sse_frame(
             frame,
             &mut self.acc,
             self.ctx,
@@ -181,7 +183,8 @@ impl<'a> XaiFrameParser<'a> {
             self.event_tx,
             self.thinking_cb,
         )
-        .await
+        .await?;
+        Ok(self.is_done)
     }
 
     /// End the reply and return the turn.
@@ -189,6 +192,11 @@ impl<'a> XaiFrameParser<'a> {
         if !self.acc.seen_any_frame {
             return Err(XaiError::MalformedResponse(
                 "xAI SSE stream contained zero data frames".to_owned(),
+            ));
+        }
+        if !self.is_done && self.acc.finish_reason_raw.is_none() {
+            return Err(XaiError::MalformedResponse(
+                "xAI SSE stream ended before the reply was complete".to_owned(),
             ));
         }
         finalize_xai_turn(self.acc, self.ctx, self.event_tx, self.replay_store).await
