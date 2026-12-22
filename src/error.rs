@@ -1,32 +1,16 @@
 //! Error definitions for `oms-provider-xai` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
-use std::fmt;
-
 use oms_contracts::{ContractError, LogicalCallId};
+pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
+use oms_provider_support::{
+    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, SseUtf8Error,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
 
-/// Classification of an RFC-0001 B4 malformed native tool-call correlation failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MalformedCorrelationKind {
-    /// Host-owned function call omitted or sent an empty/whitespace native `id`/`call_id`.
-    MissingOrEmptyCallId,
-    /// Two or more host-owned function calls in the same batch shared a native `id`/`call_id`.
-    DuplicateCallId,
-    /// Streamed data for the same tool call `index` supplied conflicting non-empty native
-    /// `id`/`call_id`s.
-    ConflictingCallId,
-}
-
-impl fmt::Display for MalformedCorrelationKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingOrEmptyCallId => f.write_str("missing_or_empty_call_id"),
-            Self::DuplicateCallId => f.write_str("duplicate_call_id"),
-            Self::ConflictingCallId => f.write_str("conflicting_call_id"),
-        }
-    }
-}
+/// How xAI reports errors in JSON responses and stream frames.
+pub(crate) const ERROR_FORMAT: JsonErrorFormat =
+    JsonErrorFormat::new(ErrorCodeField::CodeOrNumber).with_text_errors();
 
 /// Typed errors produced by [`crate::XaiProvider`], request encoding, and SSE/JSON parsing.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -100,6 +84,18 @@ impl XaiError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+}
+
+impl From<LogicalCallIdsExhausted> for XaiError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<SseUtf8Error> for XaiError {
+    fn from(error: SseUtf8Error) -> Self {
+        Self::MalformedResponse(error.to_string())
     }
 }
 

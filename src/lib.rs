@@ -30,7 +30,6 @@ pub mod encode;
 pub mod error;
 pub mod parse;
 pub mod provider;
-mod scrub;
 
 pub use config::{
     AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
@@ -52,8 +51,7 @@ pub use error::{MalformedCorrelationKind, XaiError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    ParseContext, SseFrame, ThinkingCallback, Utf8SseDecoder, XaiCallCorrelation, XaiReplayPayload,
-    XaiTurnOutcome, is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks,
-    parse_xai_stream,
+    ParseContext, ThinkingCallback, XaiCallCorrelation, XaiReplayPayload, XaiTurnOutcome,
+    is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks, parse_xai_stream,
 };
 pub use provider::XaiProvider;

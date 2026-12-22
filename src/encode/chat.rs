@@ -1,0 +1,318 @@
+//! Chat Completions (`/v1/chat/completions`) request body.
+
+use std::collections::HashMap;
+
+use oms_contracts::{
+    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
+    ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+};
+use oms_provider_support::{
+    encode_tool_outcome, extract_host_call_order, join_instructions, scrub_error_label,
+};
+use serde_json::{Map, Value, json};
+
+use super::{request::effective_model, tool_results::order_native_tool_results};
+use crate::{
+    config::XaiConfig,
+    error::{MalformedCorrelationKind, XaiError},
+};
+
+/// Map a canonical [`ToolDescriptor`] to an xAI Chat Completions function tool definition.
+pub fn encode_chat_tool_descriptor(desc: &ToolDescriptor) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": desc.tool_id,
+            "description": desc.description,
+            "parameters": desc.input_schema_json,
+        }
+    })
+}
+
+pub(super) fn encode_chat_completions_body(
+    config: &XaiConfig,
+    plan: &ProviderRequestPlan,
+    system_contributions: &[String],
+    developer_contributions: &[String],
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+) -> Result<Value, XaiError> {
+    let mut wire_messages: Vec<Value> = Vec::new();
+
+    if let Some(instr) = join_instructions(
+        config.instructions_override.as_deref(),
+        system_contributions,
+    ) {
+        wire_messages.push(json!({
+            "role": "system",
+            "content": instr,
+        }));
+    }
+
+    for contrib in developer_contributions {
+        if !contrib.is_empty() {
+            wire_messages.push(json!({
+                "role": "system",
+                "content": contrib,
+            }));
+        }
+    }
+
+    encode_chat_message_slice(
+        &plan.messages,
+        config.strip_thinking_history,
+        call_id_by_logical,
+        &mut wire_messages,
+    )?;
+
+    let mut body = Map::new();
+    body.insert(
+        "model".to_owned(),
+        Value::String(effective_model(config, plan).to_owned()),
+    );
+    body.insert("messages".to_owned(), Value::Array(wire_messages));
+    body.insert("stream".to_owned(), Value::Bool(config.stream));
+
+    if config.stream && config.include_stream_usage {
+        body.insert(
+            "stream_options".to_owned(),
+            json!({ "include_usage": true }),
+        );
+    }
+
+    if let Some(max_tokens) = config.max_output_tokens {
+        body.insert("max_tokens".to_owned(), json!(max_tokens));
+    }
+
+    if let Some(effort) = config.reasoning_effort {
+        body.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(effort.as_str().to_owned()),
+        );
+    }
+
+    if let Some(ref search) = config.search_parameters {
+        let search_val =
+            serde_json::to_value(search).map_err(|error| XaiError::Json(error.to_string()))?;
+        body.insert("search_parameters".to_owned(), search_val);
+    }
+
+    if !plan.tools.is_empty() {
+        let encoded_tools: Vec<Value> =
+            plan.tools.iter().map(encode_chat_tool_descriptor).collect();
+        body.insert("tools".to_owned(), Value::Array(encoded_tools));
+    }
+
+    Ok(Value::Object(body))
+}
+
+fn encode_chat_message_slice(
+    messages: &[CanonicalMessage],
+    strip_thinking_history: bool,
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    out_messages: &mut Vec<Value>,
+) -> Result<(), XaiError> {
+    let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
+    let mut idx = 0;
+
+    while let Some(msg) = messages.get(idx) {
+        match msg.role {
+            MessageRole::System | MessageRole::Developer | MessageRole::User => {
+                let role_str = if msg.role == MessageRole::User {
+                    "user"
+                } else {
+                    "system"
+                };
+
+                let mut text_segments: Vec<String> = Vec::new();
+                let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            text_segments.push(text.clone());
+                        }
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolCall(_) => {}
+                        ContentBlock::ImageRef {
+                            blob_ref,
+                            media_type,
+                        } => {
+                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            text_segments
+                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            text_segments.push(format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ToolResult(result) => {
+                            inline_tool_results.push(result);
+                        }
+                    }
+                }
+
+                if !text_segments.is_empty() || inline_tool_results.is_empty() {
+                    out_messages.push(json!({
+                        "role": role_str,
+                        "content": text_segments.join("\n"),
+                    }));
+                }
+
+                if !inline_tool_results.is_empty() {
+                    emit_ordered_chat_tool_results(
+                        &inline_tool_results,
+                        call_id_by_logical,
+                        &expected_call_order,
+                        out_messages,
+                    )?;
+                }
+                idx += 1;
+            }
+
+            MessageRole::Assistant => {
+                expected_call_order = extract_host_call_order(msg);
+                let mut text_segments: Vec<String> = Vec::new();
+                let mut reasoning_segments: Vec<String> = Vec::new();
+                let mut function_calls: Vec<&ToolCallSpec> = Vec::new();
+
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::Text { text } if !text.is_empty() => {
+                            text_segments.push(text.clone());
+                        }
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
+                        ContentBlock::Reasoning { text, signature } => {
+                            if !strip_thinking_history && signature.is_none() && !text.is_empty() {
+                                reasoning_segments.push(text.clone());
+                            }
+                        }
+                        ContentBlock::ToolCall(spec) => {
+                            if spec.execution_owner == ExecutionOwner::Host {
+                                function_calls.push(spec);
+                            }
+                        }
+                        ContentBlock::Redacted { reason, .. } => {
+                            text_segments.push(format!("[redacted: {reason}]"));
+                        }
+                        ContentBlock::ArtifactRef {
+                            blob_ref,
+                            media_type,
+                            label,
+                        } => {
+                            let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
+                            text_segments
+                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                        }
+                    }
+                }
+
+                let mut encoded_tool_calls: Vec<Value> = Vec::with_capacity(function_calls.len());
+                for spec in function_calls {
+                    let native_call_id = spec
+                        .provider_call_id
+                        .as_ref()
+                        .map(|id| id.as_str().trim())
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| XaiError::MalformedNativeCorrelation {
+                            kind: MalformedCorrelationKind::MissingOrEmptyCallId,
+                            logical_call_ids: vec![spec.logical_call_id],
+                            native_call_id: None,
+                            detail: format!(
+                                "cannot replay host tool call `{}` ({}) without native ProviderCallId",
+                                scrub_error_label(&spec.tool_name), spec.logical_call_id
+                            ),
+                        })?;
+
+                    let arguments_str = serde_json::to_string(&spec.arguments_json)
+                        .map_err(|error| XaiError::Json(error.to_string()))?;
+
+                    encoded_tool_calls.push(json!({
+                        "id": native_call_id,
+                        "type": "function",
+                        "function": {
+                            "name": spec.tool_name,
+                            "arguments": arguments_str,
+                        }
+                    }));
+                }
+
+                let joined_text = text_segments.join("\n");
+                if !joined_text.is_empty()
+                    || !encoded_tool_calls.is_empty()
+                    || !reasoning_segments.is_empty()
+                {
+                    let mut asst_obj = Map::new();
+                    asst_obj.insert("role".to_owned(), Value::String("assistant".to_owned()));
+                    if joined_text.is_empty() && !encoded_tool_calls.is_empty() {
+                        asst_obj.insert("content".to_owned(), Value::Null);
+                    } else {
+                        asst_obj.insert("content".to_owned(), Value::String(joined_text));
+                    }
+                    if !reasoning_segments.is_empty() {
+                        asst_obj.insert(
+                            "reasoning_content".to_owned(),
+                            Value::String(reasoning_segments.join("\n")),
+                        );
+                    }
+                    if !encoded_tool_calls.is_empty() {
+                        asst_obj.insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
+                    }
+                    out_messages.push(Value::Object(asst_obj));
+                }
+
+                idx += 1;
+            }
+
+            MessageRole::Tool => {
+                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
+                        if let ContentBlock::ToolResult(result) = block {
+                            grouped_results.push(result);
+                        }
+                    }
+                    idx += 1;
+                }
+                emit_ordered_chat_tool_results(
+                    &grouped_results,
+                    call_id_by_logical,
+                    &expected_call_order,
+                    out_messages,
+                )?;
+                expected_call_order.clear();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_ordered_chat_tool_results(
+    results: &[&ToolResultBlock],
+    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
+    out_messages: &mut Vec<Value>,
+) -> Result<(), XaiError> {
+    for (native_id, result) in
+        order_native_tool_results(results, call_id_by_logical, expected_call_order)?
+    {
+        out_messages.push(json!({
+            "role": "tool",
+            "tool_call_id": native_id,
+            "content": encode_tool_outcome(&result.outcome),
+        }));
+    }
+    Ok(())
+}
