@@ -130,7 +130,7 @@ impl XaiProvider {
         encoded: &EncodedXaiRequest,
     ) -> Result<HttpBrokerRequest, XaiError> {
         let body_bytes =
-            serde_json::to_vec(&encoded.body).map_err(|e| XaiError::Json(e.to_string()))?;
+            serde_json::to_vec(&encoded.body).map_err(|error| XaiError::Json(error.to_string()))?;
         let epochs = self.epoch_provider.current_epochs();
 
         Ok(HttpBrokerRequest {
@@ -166,7 +166,7 @@ impl XaiProvider {
                 let host_calls: Vec<_> = msg
                     .content
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::ToolCall(spec)
                             if spec.execution_owner == ExecutionOwner::Host =>
                         {
@@ -223,17 +223,20 @@ impl XaiProvider {
                 break;
             }
         }
-        if let Some(end_idx) = leading_sys_end {
+        if let Some((first_msg, end_msg)) = messages
+            .first()
+            .zip(leading_sys_end.and_then(|end_idx| messages.get(end_idx)))
+        {
             protected_spans.push(SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first_msg.entry_id,
+                end_entry: end_msg.entry_id,
             });
         }
 
         let entry_to_index: HashMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.entry_id, i))
+            .map(|(index, msg)| (msg.entry_id, index))
             .collect();
 
         if let Some(last_msg) = messages.last() {
@@ -458,14 +461,14 @@ fn estimate_plan_token_cost(config: &XaiConfig, plan: &ProviderRequestPlan) -> u
                 }
                 ContentBlock::ToolCall(spec) => {
                     total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(json) = serde_json::to_string(&spec.arguments_json) {
+                        total_bytes = total_bytes.saturating_add(json.len() as u64);
                     }
                 }
                 ContentBlock::ToolResult(res) => {
                     total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(json) = serde_json::to_string(&res.outcome) {
+                        total_bytes = total_bytes.saturating_add(json.len() as u64);
                     }
                 }
                 ContentBlock::ImageRef { media_type, .. } => {
@@ -475,8 +478,8 @@ fn estimate_plan_token_cost(config: &XaiConfig, plan: &ProviderRequestPlan) -> u
                     media_type, label, ..
                 } => {
                     total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(l) = label {
-                        total_bytes = total_bytes.saturating_add(l.len() as u64);
+                    if let Some(label) = label {
+                        total_bytes = total_bytes.saturating_add(label.len() as u64);
                     }
                 }
                 ContentBlock::Redacted { reason, .. } => {
@@ -490,8 +493,8 @@ fn estimate_plan_token_cost(config: &XaiConfig, plan: &ProviderRequestPlan) -> u
         total_bytes = total_bytes
             .saturating_add(tool.tool_id.len() as u64)
             .saturating_add(tool.description.len() as u64);
-        if let Ok(s) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(s.len() as u64);
+        if let Ok(json) = serde_json::to_string(&tool.input_schema_json) {
+            total_bytes = total_bytes.saturating_add(json.len() as u64);
         }
     }
 
@@ -511,15 +514,19 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
     (None, truncate_utf8(text.trim(), 512))
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
     let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
+    while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = s[..end].to_owned();
+    #[expect(
+        clippy::string_slice,
+        reason = "`end` was walked back to a char boundary above"
+    )]
+    let mut out = text[..end].to_owned();
     out.push_str("...");
     out
 }

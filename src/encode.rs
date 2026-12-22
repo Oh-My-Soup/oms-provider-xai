@@ -186,7 +186,10 @@ pub fn build_xai_headers(
                 "cache_routing_key must not be blank".to_owned(),
             ));
         }
-        if key_str.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if key_str
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+        {
             return Err(XaiError::InvalidCacheRoutingKey(
                 "cache_routing_key contains forbidden HTTP header control bytes".to_owned(),
             ));
@@ -236,8 +239,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key_for(&plan.authorization_domain)?;
     let model = effective_model(config, plan);
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|msg| (msg.entry_id, msg))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -261,11 +267,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -273,9 +279,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -283,16 +289,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -352,7 +358,7 @@ pub fn encode_xai_request_with_options(
     let endpoint_url = config.resolved_endpoint_url()?;
     let compatibility_key = config.compatibility_key_for(&plan.authorization_domain)?;
     let headers = build_xai_headers(config, plan)?;
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries)?;
 
     let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
@@ -478,7 +484,8 @@ fn encode_chat_completions_body(
     }
 
     if let Some(ref search) = config.search_parameters {
-        let search_val = serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
+        let search_val =
+            serde_json::to_value(search).map_err(|error| XaiError::Json(error.to_string()))?;
         body.insert("search_parameters".to_owned(), search_val);
     }
 
@@ -501,6 +508,10 @@ fn encode_responses_body(
 ) -> Result<(Value, RequestReplayStrategy), XaiError> {
     let evaluation = evaluate_continuation(config, plan, options)?;
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`evaluate_continuation` only returns `Valid` when `delta_start_index < messages.len()`"
+    )]
     let (previous_response_id, message_slice, strategy) = match evaluation {
         ContinuationEval::Valid {
             previous_response_id,
@@ -533,12 +544,12 @@ fn encode_responses_body(
     // Determine expected host call order from the preceding assistant message when in delta mode.
     let prior_expected_order = if previous_response_id.is_some() {
         let ack_len = plan.messages.len().saturating_sub(message_slice.len());
-        plan.messages[..ack_len]
+        plan.messages
             .iter()
+            .take(ack_len)
             .rev()
-            .find(|m| m.role == MessageRole::Assistant)
-            .map(extract_host_call_order)
-            .unwrap_or_default()
+            .find(|msg| msg.role == MessageRole::Assistant)
+            .map_or_default(extract_host_call_order)
     } else {
         Vec::new()
     };
@@ -578,7 +589,8 @@ fn encode_responses_body(
     }
 
     if let Some(ref search) = config.search_parameters {
-        let search_val = serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
+        let search_val =
+            serde_json::to_value(search).map_err(|error| XaiError::Json(error.to_string()))?;
         body.insert("search_parameters".to_owned(), search_val);
     }
 
@@ -615,7 +627,7 @@ fn evaluate_continuation(
         .previous_response_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|id| !id.is_empty())
     else {
         return Ok(ContinuationEval::Fallback(
             FallbackReason::MissingPreviousResponseId,
@@ -643,8 +655,8 @@ fn evaluate_continuation(
         ));
     }
 
-    for (idx, expected_entry_id) in ack.iter().enumerate() {
-        if plan.messages[idx].entry_id != *expected_entry_id {
+    for (msg, expected_entry_id) in plan.messages.iter().zip(ack) {
+        if msg.entry_id != *expected_entry_id {
             return Ok(ContinuationEval::Fallback(
                 FallbackReason::AcknowledgedPrefixMismatch,
             ));
@@ -681,16 +693,16 @@ fn collect_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 
@@ -729,8 +741,8 @@ fn build_combined_instructions(
     system_contributions: &[String],
 ) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
-    if let Some(s) = override_str.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push(s);
+    if let Some(text) = override_str.map(str::trim).filter(|text| !text.is_empty()) {
+        parts.push(text);
     }
     for contrib in system_contributions {
         let trimmed = contrib.trim();
@@ -766,14 +778,13 @@ fn encode_chat_message_slice(
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = 0;
 
-    while idx < messages.len() {
-        let msg = &messages[idx];
+    while let Some(msg) = messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
-                let role_str = match msg.role {
-                    MessageRole::System | MessageRole::Developer => "system",
-                    MessageRole::User => "user",
-                    _ => unreachable!(),
+                let role_str = if msg.role == MessageRole::User {
+                    "user"
+                } else {
+                    "system"
                 };
 
                 let mut text_segments: Vec<String> = Vec::new();
@@ -784,7 +795,9 @@ fn encode_chat_message_slice(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             text_segments.push(text.clone());
                         }
-                        ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolCall(_) => {}
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
@@ -806,7 +819,6 @@ fn encode_chat_message_slice(
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
                         }
-                        ContentBlock::ToolCall(_) => {}
                     }
                 }
 
@@ -839,7 +851,9 @@ fn encode_chat_message_slice(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             text_segments.push(text.clone());
                         }
-                        ContentBlock::Text { .. } => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
                         ContentBlock::Reasoning { text, signature } => {
                             if !strip_thinking_history && signature.is_none() && !text.is_empty() {
                                 reasoning_segments.push(text.clone());
@@ -862,7 +876,6 @@ fn encode_chat_message_slice(
                             text_segments
                                 .push(format!("[artifact: {display_label} ({media_type})]"));
                         }
-                        ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
                     }
                 }
 
@@ -872,7 +885,7 @@ fn encode_chat_message_slice(
                         .provider_call_id
                         .as_ref()
                         .map(|id| id.as_str().trim())
-                        .filter(|s| !s.is_empty())
+                        .filter(|id| !id.is_empty())
                         .ok_or_else(|| XaiError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![spec.logical_call_id],
@@ -884,7 +897,7 @@ fn encode_chat_message_slice(
                         })?;
 
                     let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|e| XaiError::Json(e.to_string()))?;
+                        .map_err(|error| XaiError::Json(error.to_string()))?;
 
                     encoded_tool_calls.push(json!({
                         "id": native_call_id,
@@ -925,8 +938,11 @@ fn encode_chat_message_slice(
 
             MessageRole::Tool => {
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < messages.len() && messages[idx].role == MessageRole::Tool {
-                    for block in &messages[idx].content {
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(result) = block {
                             grouped_results.push(result);
                         }
@@ -955,15 +971,15 @@ fn encode_responses_message_slice(
 ) -> Result<(), XaiError> {
     let mut idx = 0;
 
-    while idx < messages.len() {
-        let msg = &messages[idx];
+    while let Some(msg) = messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
-                let role_str = match msg.role {
-                    MessageRole::System => "system",
-                    MessageRole::Developer => "developer",
-                    MessageRole::User => "user",
-                    _ => unreachable!(),
+                let role_str = if msg.role == MessageRole::System {
+                    "system"
+                } else if msg.role == MessageRole::Developer {
+                    "developer"
+                } else {
+                    "user"
                 };
                 let mut content_parts: Vec<Value> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
@@ -973,7 +989,9 @@ fn encode_responses_message_slice(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             content_parts.push(json!({ "type": "input_text", "text": text }));
                         }
-                        ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ToolCall(_) => {}
                         ContentBlock::ImageRef {
                             blob_ref,
                             media_type,
@@ -1003,7 +1021,6 @@ fn encode_responses_message_slice(
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
                         }
-                        ContentBlock::ToolCall(_) => {}
                     }
                 }
 
@@ -1035,7 +1052,10 @@ fn encode_responses_message_slice(
                         ContentBlock::Text { text } if !text.is_empty() => {
                             text_parts.push(json!({ "type": "output_text", "text": text }));
                         }
-                        ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {}
                         ContentBlock::ToolCall(spec) => {
                             if spec.execution_owner == ExecutionOwner::Host {
                                 function_calls.push(spec);
@@ -1058,7 +1078,6 @@ fn encode_responses_message_slice(
                                 "text": format!("[artifact: {display} ({media_type})]"),
                             }));
                         }
-                        ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
                     }
                 }
 
@@ -1075,7 +1094,7 @@ fn encode_responses_message_slice(
                         .provider_call_id
                         .as_ref()
                         .map(|id| id.as_str().trim())
-                        .filter(|s| !s.is_empty())
+                        .filter(|id| !id.is_empty())
                         .ok_or_else(|| XaiError::MalformedNativeCorrelation {
                             kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                             logical_call_ids: vec![spec.logical_call_id],
@@ -1087,7 +1106,7 @@ fn encode_responses_message_slice(
                         })?;
 
                     let arguments_str = serde_json::to_string(&spec.arguments_json)
-                        .map_err(|e| XaiError::Json(e.to_string()))?;
+                        .map_err(|error| XaiError::Json(error.to_string()))?;
 
                     let mut call_item = json!({
                         "type": "function_call",
@@ -1095,8 +1114,10 @@ fn encode_responses_message_slice(
                         "name": spec.tool_name,
                         "arguments": arguments_str,
                     });
-                    if let Some(ref item_id) = spec.provider_item_id {
-                        call_item["id"] = Value::String(item_id.as_str().to_owned());
+                    if let (Some(item_id), Some(fields)) =
+                        (spec.provider_item_id.as_ref(), call_item.as_object_mut())
+                    {
+                        fields.insert("id".to_owned(), Value::String(item_id.as_str().to_owned()));
                     }
                     out_items.push(call_item);
                 }
@@ -1106,8 +1127,11 @@ fn encode_responses_message_slice(
 
             MessageRole::Tool => {
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
-                while idx < messages.len() && messages[idx].role == MessageRole::Tool {
-                    for block in &messages[idx].content {
+                while let Some(tool_msg) = messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(result) = block {
                             grouped_results.push(result);
                         }
@@ -1176,7 +1200,7 @@ fn resolve_ordered_tool_results(
             .as_ref()
             .or_else(|| call_id_by_logical.get(&result.logical_call_id))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| XaiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![result.logical_call_id],

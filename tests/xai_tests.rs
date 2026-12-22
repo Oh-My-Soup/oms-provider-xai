@@ -2,6 +2,7 @@
 //! R9–R11, R19, B4, B5; faithful to upstream `xai-base-url.ts`).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     collections::BTreeMap,
@@ -71,9 +72,9 @@ async fn read_http_request(stream: &mut TcpStream) -> CapturedHttpRequest {
     let mut content_length = 0usize;
 
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
+        if let Some((raw_key, raw_value)) = line.split_once(':') {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = raw_value.trim().to_owned();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
             }
@@ -187,7 +188,8 @@ fn mk_plan(
         replay_attachments: Vec::new(),
         continuation: None,
         projection_constraints: None,
-        cache_routing_key: cache_key.map(|k| PromptCacheRoutingKey::new(k).expect("routing key")),
+        cache_routing_key: cache_key
+            .map(|key| PromptCacheRoutingKey::new(key).expect("routing key")),
         prefix_fingerprint: None,
         authorization_domain: AuthorizationDomain::new(domain).expect("domain"),
         plan_digest: ContentDigest::sha256_of(format!("xai-plan-{turn_id}-{domain}").as_bytes()),
@@ -413,8 +415,8 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
         events1.push(ev);
     }
 
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::RequestAcknowledged {
             response_id: Some(id),
             ..
@@ -423,22 +425,22 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
     );
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::UsageUpdate(_)))
+            .any(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
     );
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::ReplayAttachmentProduced(_)))
+            .any(|event| matches!(event, ProviderEvent::ReplayAttachmentProduced(_)))
     );
     assert!(
         events1
             .iter()
-            .any(|e| matches!(e, ProviderEvent::Completed(_)))
+            .any(|event| matches!(event, ProviderEvent::Completed(_)))
     );
 
     assert_eq!(outcome1.turn.response_id.as_deref(), Some("chatcmpl-xai-1"));
@@ -458,17 +460,19 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
     let tc = &outcome1.turn.tool_calls[0];
     assert_eq!(tc.tool_name, "get_weather");
     assert_eq!(
-        tc.provider_call_id.as_ref().map(|id| id.as_str()),
+        tc.provider_call_id
+            .as_ref()
+            .map(oms_contracts::ProviderCallId::as_str),
         Some("call_xai_42")
     );
     assert_eq!(tc.arguments_json, json!({ "city": "Tokyo" }));
 
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ReasoningDelta { delta } if delta == "Checking live weather tool first."
     )));
-    assert!(events1.iter().any(|e| matches!(
-        e,
+    assert!(events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::TextDelta { delta } if delta == "Let me check Tokyo weather."
     )));
 
@@ -517,8 +521,8 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
         .await
         .expect("turn 2 succeeds");
     assert_eq!(outcome2.turn.finish_reason, ProviderFinishReason::Stop);
-    assert!(outcome2.turn.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(outcome2.turn.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Text { text } if text == "Tokyo is 19C and clear."
     )));
 
@@ -1023,7 +1027,7 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
     let trap_hits_clone = Arc::clone(&trap_hits);
 
     let trap_task = tokio::spawn(async move {
-        if let Ok((mut s, _)) = tokio::time::timeout(
+        if let Ok((mut socket, _)) = tokio::time::timeout(
             std::time::Duration::from_millis(500),
             trap_listener.accept(),
         )
@@ -1031,8 +1035,8 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
         .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
         {
             trap_hits_clone.fetch_add(1, Ordering::SeqCst);
-            let _ = read_http_request(&mut s).await;
-            let _ = s
+            let _ = read_http_request(&mut socket).await;
+            let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await;
         }
@@ -1212,8 +1216,8 @@ async fn multibyte_utf8_split_across_sse_chunks_and_oms_module_toml_validation()
         .await
         .expect("live chunked UTF-8 SSE must succeed");
     server_task.await.expect("server join");
-    assert!(live_res.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(live_res.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Text { text } if text == "東京から🚀 naïve café!"
     )));
 

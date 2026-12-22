@@ -121,7 +121,7 @@ pub fn resolve_xai_base_url(
     }
     if let Some(raw_override) = env_base_url_override
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
     {
         return validate_and_normalize_base_url(raw_override);
     }
@@ -282,6 +282,10 @@ const fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde `default` for an `Option<u64>` field must return the field type"
+)]
 const fn default_continuation_ttl_ms() -> Option<u64> {
     Some(DEFAULT_CONTINUATION_TTL_MS)
 }
@@ -361,6 +365,10 @@ pub struct XaiConfig {
     pub include_stream_usage: bool,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "`instructions_override` holds prompt text and is left out of Debug output"
+)]
 impl fmt::Debug for XaiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("XaiConfig")
@@ -589,8 +597,9 @@ fn validate_and_normalize_base_url(raw: &str) -> Result<String, XaiError> {
             "xAI base_url must not be empty".to_owned(),
         ));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| XaiError::InvalidConfig(format!("invalid xAI base_url `{trimmed}`: {e}")))?;
+    let parsed = Url::parse(trimmed).map_err(|error| {
+        XaiError::InvalidConfig(format!("invalid xAI base_url `{trimmed}`: {error}"))
+    })?;
     match parsed.scheme() {
         "https" | "http" => {}
         other => {
@@ -660,6 +669,10 @@ impl EpochProvider for StaticEpochProvider {
 
 /// Thread-safe mutable epoch provider suitable for live runtime integration.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "fields mirror the `EpochSnapshot` names and appear in Debug output"
+)]
 pub struct AtomicEpochProvider {
     lease_epoch: AtomicU64,
     policy_epoch: AtomicU64,
@@ -714,8 +727,9 @@ impl Clock for SystemClock {
     fn now_unix_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 

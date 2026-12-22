@@ -86,9 +86,9 @@ pub struct XaiTurnOutcome {
 /// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
 /// versus non-streaming JSON fallback.
 pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            let lower = v.to_ascii_lowercase();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let lower = value.to_ascii_lowercase();
             if lower.contains("text/event-stream") {
                 return true;
             }
@@ -133,6 +133,10 @@ impl Utf8SseDecoder {
     }
 
     /// Feed an arbitrary raw byte chunk, returning all complete [`SseFrame`]s decoded so far.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`offset` and `offset + valid_up_to` never exceed `slice.len()`"
+    )]
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, XaiError> {
         let mut frames = Vec::new();
         if chunk.is_empty() {
@@ -159,8 +163,8 @@ impl Utf8SseDecoder {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
                         let valid_str = std::str::from_utf8(&slice[offset..offset + valid_up_to])
-                            .map_err(|e| {
-                            XaiError::MalformedResponse(format!("UTF-8 decode error: {e}"))
+                            .map_err(|error| {
+                            XaiError::MalformedResponse(format!("UTF-8 decode error: {error}"))
                         })?;
                         self.ingest_str(valid_str, &mut frames);
                         offset += valid_up_to;
@@ -234,13 +238,13 @@ impl Utf8SseDecoder {
     fn flush_line(&mut self, out_frames: &mut Vec<SseFrame>) {
         let line = std::mem::take(&mut self.line_buf);
         if line.is_empty() {
-            if !self.current_data_lines.is_empty() {
+            if self.current_data_lines.is_empty() {
+                self.current_event = None;
+            } else {
                 out_frames.push(SseFrame {
                     event: self.current_event.take(),
                     data: std::mem::take(&mut self.current_data_lines).join("\n"),
                 });
-            } else {
-                self.current_event = None;
             }
             return;
         }
@@ -288,7 +292,10 @@ struct XaiStreamAccumulator {
 
 impl XaiStreamAccumulator {
     fn next_tool_index(&self) -> usize {
-        self.tool_calls.keys().next_back().map_or(0, |k| k + 1)
+        self.tool_calls
+            .keys()
+            .next_back()
+            .map_or(0, |last| last + 1)
     }
 
     fn push_citation(&mut self, url: &str) {
@@ -301,8 +308,8 @@ impl XaiStreamAccumulator {
     fn ingest_citations_value(&mut self, val: &Value) {
         if let Some(arr) = val.as_array() {
             for item in arr {
-                if let Some(s) = item.as_str() {
-                    self.push_citation(s);
+                if let Some(text) = item.as_str() {
+                    self.push_citation(text);
                 } else if let Some(url) = item
                     .get("url")
                     .or_else(|| item.get("uri"))
@@ -423,8 +430,9 @@ pub async fn parse_xai_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<XaiTurnOutcome, XaiError> {
-    let payload: Value = serde_json::from_slice(json_bytes)
-        .map_err(|e| XaiError::MalformedResponse(format!("invalid xAI JSON response body: {e}")))?;
+    let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
+        XaiError::MalformedResponse(format!("invalid xAI JSON response body: {error}"))
+    })?;
 
     if !payload.is_object() {
         return Err(XaiError::MalformedResponse(
@@ -432,7 +440,7 @@ pub async fn parse_xai_body(
         ));
     }
 
-    if payload.get("error").is_some_and(|e| !e.is_null()) {
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) = extract_error_fields(payload.get("error"), "xAI API error");
         return Err(XaiError::ProviderError { code, message });
     }
@@ -476,12 +484,12 @@ async fn process_chat_sse_frame(
         return Ok(true);
     }
 
-    let payload: Value = serde_json::from_str(trimmed).map_err(|e| {
-        XaiError::MalformedResponse(format!("invalid xAI Chat SSE JSON frame: {e}"))
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        XaiError::MalformedResponse(format!("invalid xAI Chat SSE JSON frame: {error}"))
     })?;
     acc.seen_any_frame = true;
 
-    if payload.get("error").is_some_and(|e| !e.is_null()) {
+    if payload.get("error").is_some_and(|error| !error.is_null()) {
         let (code, message) = extract_error_fields(payload.get("error"), "xAI Chat SSE error");
         return Err(XaiError::ProviderError { code, message });
     }
@@ -502,7 +510,7 @@ async fn ingest_chat_chunk(
         if let Some(id) = payload
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
         {
             acc.response_id = Some(id.to_owned());
         }
@@ -525,7 +533,7 @@ async fn ingest_chat_chunk(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .filter(|text| !text.trim().is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
@@ -559,11 +567,11 @@ async fn ingest_chat_delta(
     let reasoning_delta = obj
         .get("reasoning_content")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
         .or_else(|| {
             obj.get("reasoning")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
         });
 
     if let Some(r_delta) = reasoning_delta {
@@ -587,23 +595,23 @@ async fn ingest_chat_delta(
             let part_type = part.get("type").and_then(Value::as_str).unwrap_or("text");
             match part_type {
                 "thinking" | "reasoning" => {
-                    if let Some(t) = part
+                    if let Some(text) = part
                         .get("thinking")
                         .or_else(|| part.get("text"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                        .filter(|value| !value.is_empty())
                     {
-                        emit_thinking_delta(acc, t, event_tx, thinking_cb).await?;
+                        emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
                     }
                 }
                 _ => {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            acc.text_buf.push_str(t);
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            acc.text_buf.push_str(text);
                             send_event(
                                 event_tx,
                                 ProviderEvent::TextDelta {
-                                    delta: t.to_owned(),
+                                    delta: text.to_owned(),
                                 },
                             )
                             .await?;
@@ -620,60 +628,56 @@ async fn ingest_chat_delta(
             let index = tc_item
                 .get("index")
                 .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(arr_pos);
+                .map_or(Ok(arr_pos), wire_index)?;
             let raw_id = tc_item
                 .get("id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let fn_obj = tc_item.get("function");
             let fn_name = fn_obj
-                .and_then(|f| f.get("name"))
+                .and_then(|function| function.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let fn_args_delta = fn_obj
-                .and_then(|f| f.get("arguments"))
+                .and_then(|function| function.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let logical_id = match acc.tool_calls.get_mut(&index) {
-                Some(existing) => {
-                    if existing
-                        .raw_call_id
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .is_empty()
-                    {
-                        if let Some(cid) = raw_id.filter(|s| !s.trim().is_empty()) {
-                            existing.raw_call_id = Some(cid);
-                        }
+            let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&index) {
+                if existing
+                    .raw_call_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    if let Some(cid) = raw_id.filter(|id| !id.trim().is_empty()) {
+                        existing.raw_call_id = Some(cid);
                     }
-                    if !fn_name.is_empty() {
-                        if existing.tool_name.is_empty() {
-                            existing.tool_name = fn_name.to_owned();
-                        } else if existing.tool_name != fn_name {
-                            existing.tool_name.push_str(fn_name);
-                        }
+                }
+                if !fn_name.is_empty() {
+                    if existing.tool_name.is_empty() {
+                        fn_name.clone_into(&mut existing.tool_name);
+                    } else if existing.tool_name != fn_name {
+                        existing.tool_name.push_str(fn_name);
                     }
-                    existing.arguments_buf.push_str(fn_args_delta);
-                    existing.logical_call_id
                 }
-                None => {
-                    let logical_call_id = id_alloc.allocate()?;
-                    acc.tool_calls.insert(
-                        index,
-                        PendingToolCall {
-                            logical_call_id,
-                            raw_call_id: raw_id,
-                            raw_item_id: None,
-                            tool_name: fn_name.to_owned(),
-                            arguments_buf: fn_args_delta.to_owned(),
-                            final_arguments: None,
-                        },
-                    );
-                    logical_call_id
-                }
+                existing.arguments_buf.push_str(fn_args_delta);
+                existing.logical_call_id
+            } else {
+                let logical_call_id = id_alloc.allocate()?;
+                acc.tool_calls.insert(
+                    index,
+                    PendingToolCall {
+                        logical_call_id,
+                        raw_call_id: raw_id,
+                        raw_item_id: None,
+                        tool_name: fn_name.to_owned(),
+                        arguments_buf: fn_args_delta.to_owned(),
+                        final_arguments: None,
+                    },
+                );
+                logical_call_id
             };
 
             if !fn_args_delta.is_empty() {
@@ -713,8 +717,8 @@ async fn process_responses_sse_frame(
         return Ok(true);
     }
 
-    let payload: Value = serde_json::from_str(trimmed).map_err(|e| {
-        XaiError::MalformedResponse(format!("invalid xAI Responses SSE JSON frame: {e}"))
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        XaiError::MalformedResponse(format!("invalid xAI Responses SSE JSON frame: {error}"))
     })?;
     acc.seen_any_frame = true;
 
@@ -747,7 +751,7 @@ async fn process_responses_sse_frame(
             if let Some(id) = payload
                 .pointer("/response/id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+                .filter(|text| !text.trim().is_empty())
             {
                 acc.response_id = Some(id.to_owned());
             }
@@ -797,7 +801,8 @@ async fn process_responses_sse_frame(
                 let output_index = payload
                     .get("output_index")
                     .and_then(Value::as_u64)
-                    .map(|v| v as usize);
+                    .map(wire_index)
+                    .transpose()?;
                 ingest_responses_item(acc, item, output_index, id_alloc)?;
             }
         }
@@ -806,34 +811,32 @@ async fn process_responses_sse_frame(
             let output_index = payload
                 .get("output_index")
                 .and_then(Value::as_u64)
-                .map(|v| v as usize);
+                .map(wire_index)
+                .transpose()?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
 
             let idx = resolve_response_tool_index(acc, output_index, item_id);
-            let logical_id = match acc.tool_calls.get_mut(&idx) {
-                Some(existing) => {
-                    existing.arguments_buf.push_str(delta);
-                    existing.logical_call_id
+            let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&idx) {
+                existing.arguments_buf.push_str(delta);
+                existing.logical_call_id
+            } else {
+                let logical_call_id = id_alloc.allocate()?;
+                if let Some(iid) = item_id {
+                    acc.item_id_to_index.insert(iid.to_owned(), idx);
                 }
-                None => {
-                    let logical_call_id = id_alloc.allocate()?;
-                    if let Some(iid) = item_id {
-                        acc.item_id_to_index.insert(iid.to_owned(), idx);
-                    }
-                    acc.tool_calls.insert(
-                        idx,
-                        PendingToolCall {
-                            logical_call_id,
-                            raw_call_id: None,
-                            raw_item_id: item_id.map(ToOwned::to_owned),
-                            tool_name: String::new(),
-                            arguments_buf: delta.to_owned(),
-                            final_arguments: None,
-                        },
-                    );
-                    logical_call_id
-                }
+                acc.tool_calls.insert(
+                    idx,
+                    PendingToolCall {
+                        logical_call_id,
+                        raw_call_id: None,
+                        raw_item_id: item_id.map(ToOwned::to_owned),
+                        tool_name: String::new(),
+                        arguments_buf: delta.to_owned(),
+                        final_arguments: None,
+                    },
+                );
+                logical_call_id
             };
 
             if !delta.is_empty() {
@@ -852,7 +855,8 @@ async fn process_responses_sse_frame(
             let output_index = payload
                 .get("output_index")
                 .and_then(Value::as_u64)
-                .map(|v| v as usize);
+                .map(wire_index)
+                .transpose()?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let idx = resolve_response_tool_index(acc, output_index, item_id);
             if let Some(existing) = acc.tool_calls.get_mut(&idx) {
@@ -866,7 +870,7 @@ async fn process_responses_sse_frame(
                 if let Some(id) = resp
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|text| !text.trim().is_empty())
                 {
                     acc.response_id = Some(id.to_owned());
                 }
@@ -907,7 +911,7 @@ async fn ingest_responses_object(
     if let Some(id) = payload
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
     {
         acc.response_id = Some(id.to_owned());
     }
@@ -929,13 +933,13 @@ async fn ingest_responses_object(
                         for part in content {
                             let pt = part.get("type").and_then(Value::as_str).unwrap_or("");
                             if pt == "output_text" {
-                                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                                    if !t.is_empty() {
-                                        acc.text_buf.push_str(t);
+                                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                    if !text.is_empty() {
+                                        acc.text_buf.push_str(text);
                                         send_event(
                                             event_tx,
                                             ProviderEvent::TextDelta {
-                                                delta: t.to_owned(),
+                                                delta: text.to_owned(),
                                             },
                                         )
                                         .await?;
@@ -944,9 +948,11 @@ async fn ingest_responses_object(
                                 if let Some(annos) =
                                     part.get("annotations").and_then(Value::as_array)
                                 {
-                                    for a in annos {
-                                        if let Some(u) = a.get("url").and_then(Value::as_str) {
-                                            acc.push_citation(u);
+                                    for annotation in annos {
+                                        if let Some(url) =
+                                            annotation.get("url").and_then(Value::as_str)
+                                        {
+                                            acc.push_citation(url);
                                         }
                                     }
                                 }
@@ -956,9 +962,9 @@ async fn ingest_responses_object(
                 }
                 "reasoning" => {
                     if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                        for s in summary {
-                            if let Some(t) = s.get("text").and_then(Value::as_str) {
-                                emit_thinking_delta(acc, t, event_tx, thinking_cb).await?;
+                        for entry in summary {
+                            if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                                emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
                             }
                         }
                     }
@@ -972,6 +978,12 @@ async fn ingest_responses_object(
     }
 
     Ok(())
+}
+
+fn wire_index(value: u64) -> Result<usize, XaiError> {
+    usize::try_from(value).map_err(|_| {
+        XaiError::MalformedResponse(format!("xAI tool_call index {value} is out of range"))
+    })
 }
 
 fn resolve_response_tool_index(
@@ -998,9 +1010,9 @@ fn ingest_responses_item(
         if let Some(content) = item.get("content").and_then(Value::as_array) {
             for part in content {
                 if let Some(annos) = part.get("annotations").and_then(Value::as_array) {
-                    for a in annos {
-                        if let Some(u) = a.get("url").and_then(Value::as_str) {
-                            acc.push_citation(u);
+                    for annotation in annos {
+                        if let Some(url) = annotation.get("url").and_then(Value::as_str) {
+                            acc.push_citation(url);
                         }
                     }
                 }
@@ -1035,35 +1047,35 @@ fn ingest_responses_item(
         acc.item_id_to_index.insert(iid.clone(), idx);
     }
 
-    match acc.tool_calls.get_mut(&idx) {
-        Some(existing) => {
-            if raw_call_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                existing.raw_call_id = raw_call_id;
-            }
-            if existing.raw_item_id.is_none() {
-                existing.raw_item_id = raw_item_id;
-            }
-            if !name.is_empty() {
-                existing.tool_name = name;
-            }
-            if let Some(a) = args.filter(|s| !s.is_empty()) {
-                existing.final_arguments = Some(a);
-            }
+    if let Some(existing) = acc.tool_calls.get_mut(&idx) {
+        if raw_call_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            existing.raw_call_id = raw_call_id;
         }
-        None => {
-            let logical_call_id = id_alloc.allocate()?;
-            acc.tool_calls.insert(
-                idx,
-                PendingToolCall {
-                    logical_call_id,
-                    raw_call_id,
-                    raw_item_id,
-                    tool_name: name,
-                    arguments_buf: String::new(),
-                    final_arguments: args,
-                },
-            );
+        if existing.raw_item_id.is_none() {
+            existing.raw_item_id = raw_item_id;
         }
+        if !name.is_empty() {
+            existing.tool_name = name;
+        }
+        if let Some(arguments) = args.filter(|value| !value.is_empty()) {
+            existing.final_arguments = Some(arguments);
+        }
+    } else {
+        let logical_call_id = id_alloc.allocate()?;
+        acc.tool_calls.insert(
+            idx,
+            PendingToolCall {
+                logical_call_id,
+                raw_call_id,
+                raw_item_id,
+                tool_name: name,
+                arguments_buf: String::new(),
+                final_arguments: args,
+            },
+        );
     }
 
     Ok(())
@@ -1135,7 +1147,7 @@ async fn finalize_xai_turn(
             .raw_call_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
             .ok_or_else(|| XaiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
@@ -1145,19 +1157,19 @@ async fn finalize_xai_turn(
                     pending.tool_name, pending.logical_call_id
                 ),
             })?;
-        let provider_call_id = ProviderCallId::new(native_id_str).map_err(|e| {
+        let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
             XaiError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyCallId,
                 logical_call_ids: vec![pending.logical_call_id],
                 native_call_id: Some(native_id_str.to_owned()),
-                detail: format!("invalid native tool_call id: {e}"),
+                detail: format!("invalid native tool_call id: {error}"),
             }
         })?;
         let provider_item_id = pending
             .raw_item_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
             .map(ProviderItemId::new)
             .transpose()?;
 
@@ -1176,9 +1188,9 @@ async fn finalize_xai_turn(
         let arguments_json: Value = if raw_args.is_empty() {
             json!({})
         } else {
-            serde_json::from_str(raw_args).map_err(|e| {
+            serde_json::from_str(raw_args).map_err(|error| {
                 XaiError::MalformedResponse(format!(
-                    "invalid JSON arguments for tool `{}` ({}): {e}",
+                    "invalid JSON arguments for tool `{}` ({}): {error}",
                     pending.tool_name, pending.logical_call_id
                 ))
             })?
@@ -1276,7 +1288,7 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
             .raw_call_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|text| !text.is_empty());
 
         let Some(native_id) = trimmed_opt else {
             return Err(XaiError::MalformedNativeCorrelation {
@@ -1380,17 +1392,17 @@ fn build_replay_attachments(
         correlations,
     };
 
-    let bytes = serde_json::to_vec(&payload).map_err(|e| XaiError::Json(e.to_string()))?;
+    let bytes = serde_json::to_vec(&payload).map_err(|error| XaiError::Json(error.to_string()))?;
     let digest = ContentDigest::sha256_of(&bytes);
     let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
-    let scope = if !citations.is_empty() {
+    let scope = if citations.is_empty() {
+        format!("turn:{}:xai_correlation_metadata", ctx.turn_id.as_u64())
+    } else {
         format!(
             "turn:{}:xai_citations_and_correlation",
             ctx.turn_id.as_u64()
         )
-    } else {
-        format!("turn:{}:xai_correlation_metadata", ctx.turn_id.as_u64())
     };
 
     let attachment = ReplayAttachment {
@@ -1481,19 +1493,19 @@ pub(crate) fn extract_error_fields(
     let Some(val) = err_val else {
         return (None, default_msg.to_owned());
     };
-    if let Some(s) = val.as_str() {
-        return (None, s.to_owned());
+    if let Some(text) = val.as_str() {
+        return (None, text.to_owned());
     }
-    let code = val.get("code").and_then(|c| {
-        c.as_str()
+    let code = val.get("code").and_then(|raw| {
+        raw.as_str()
             .map(ToOwned::to_owned)
-            .or_else(|| c.as_i64().map(|n| n.to_string()))
-            .or_else(|| c.as_u64().map(|n| n.to_string()))
+            .or_else(|| raw.as_i64().map(|n| n.to_string()))
+            .or_else(|| raw.as_u64().map(|n| n.to_string()))
     });
     let message = val
         .get("message")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or(default_msg)
         .to_owned();
     (code, message)
