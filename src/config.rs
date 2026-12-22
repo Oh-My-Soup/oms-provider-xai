@@ -608,9 +608,9 @@ fn validate_and_normalize_base_url(raw: &str) -> Result<String, XaiError> {
             "xAI base_url must not be empty".to_owned(),
         ));
     }
-    let parsed = Url::parse(trimmed).map_err(|error| {
-        XaiError::InvalidConfig(format!("invalid xAI base_url `{trimmed}`: {error}"))
-    })?;
+    // The URL is not shown, because it can contain a password or a key.
+    let parsed = Url::parse(trimmed)
+        .map_err(|error| XaiError::InvalidConfig(format!("invalid xAI base_url: {error}")))?;
     match parsed.scheme() {
         "https" | "http" => {}
         other => {
