@@ -820,3 +820,19 @@ async fn streamed_arguments_count_after_an_item_with_empty_ones() {
     let (result, _) = run_frames(XaiApiDialect::Responses, &frames).await;
     assert_eq!(result, Ok(vec![json!({"path": "a.rs"})]));
 }
+
+#[tokio::test]
+async fn a_call_after_the_largest_index_is_an_error() {
+    let mut first = responses_call("{}");
+    first["output_index"] = json!(u64::MAX);
+    let second = json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "function_call", "call_id": "call_2", "name": "read_file", "arguments": "{}"
+        }
+    });
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
+    let (result, events) = run_frames(XaiApiDialect::Responses, &[first, second, completed]).await;
+    assert!(result.is_err());
+    assert!(!has_finished(&events));
+}

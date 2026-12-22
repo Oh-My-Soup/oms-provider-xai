@@ -140,7 +140,7 @@ pub(super) async fn process_responses_sse_frame(
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
 
-            let idx = resolve_response_tool_index(acc, output_index, item_id);
+            let idx = resolve_response_tool_index(acc, output_index, item_id)?;
             let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&idx) {
                 existing.arguments_buf.push_str(delta);
                 existing.logical_call_id
@@ -182,7 +182,7 @@ pub(super) async fn process_responses_sse_frame(
                 .map(wire_index)
                 .transpose()?;
             let item_id = payload.get("item_id").and_then(Value::as_str);
-            let idx = resolve_response_tool_index(acc, output_index, item_id);
+            let idx = resolve_response_tool_index(acc, output_index, item_id)?;
             if let Some(existing) = acc.tool_calls.get_mut(&idx) {
                 if let Some(args) = payload.get("arguments").and_then(Value::as_str) {
                     existing.final_arguments = Some(args.to_owned());
@@ -311,13 +311,13 @@ fn resolve_response_tool_index(
     acc: &XaiStreamAccumulator,
     output_index: Option<usize>,
     item_id: Option<&str>,
-) -> usize {
+) -> Result<usize, XaiError> {
     if let Some(iid) = item_id {
         if let Some(&existing_idx) = acc.item_id_to_index.get(iid) {
-            return existing_idx;
+            return Ok(existing_idx);
         }
     }
-    output_index.unwrap_or_else(|| acc.next_tool_index())
+    output_index.map_or_else(|| acc.next_tool_index(), Ok)
 }
 
 fn ingest_responses_item(
@@ -364,7 +364,7 @@ fn ingest_responses_item(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let idx = resolve_response_tool_index(acc, output_index, raw_item_id.as_deref());
+    let idx = resolve_response_tool_index(acc, output_index, raw_item_id.as_deref())?;
     if let Some(ref iid) = raw_item_id {
         acc.item_id_to_index.insert(iid.clone(), idx);
     }

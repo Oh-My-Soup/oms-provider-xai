@@ -58,11 +58,12 @@ pub(super) struct XaiStreamAccumulator {
 }
 
 impl XaiStreamAccumulator {
-    pub(super) fn next_tool_index(&self) -> usize {
-        self.tool_calls
-            .keys()
-            .next_back()
-            .map_or(0, |last| last + 1)
+    pub(super) fn next_tool_index(&self) -> Result<usize, XaiError> {
+        self.tool_calls.keys().next_back().map_or(Ok(0), |last| {
+            last.checked_add(1).ok_or_else(|| {
+                XaiError::MalformedResponse(format!("no tool_call index is left after {last}"))
+            })
+        })
     }
 
     pub(super) fn push_citation(&mut self, url: &str) {
