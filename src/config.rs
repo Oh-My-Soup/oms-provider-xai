@@ -2,17 +2,21 @@
 //! Live Search configuration, and RFC-0001 6-identity separation (`x-grok-conv-id`)
 //! (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19, B5; faithful to upstream `xai-base-url.ts`).
 
-use crate::error::XaiError;
+use std::{
+    fmt,
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::{
     AuthorizationDomain, CapabilityEpoch, LeaseEpoch, LogicalCallId, PolicyEpoch,
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
+
+use crate::error::XaiError;
 
 /// Stable provider identifier returned by [`oms_sdk::Provider::provider_id`].
 pub const PROVIDER_ID: &str = "xai";

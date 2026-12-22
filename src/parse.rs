@@ -4,19 +4,25 @@
 //! recorded into durable `ReplayAttachment` metadata, `cached_tokens` / `reasoning_tokens`
 //! accounting, and RFC-0001 B4 native tool-call correlation enforcement.
 
-use crate::config::{LogicalCallIdAllocator, XaiApiDialect, PROVIDER_MODULE_ID};
-use crate::error::{MalformedCorrelationKind, XaiError};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
 use oms_contracts::{
     AuthorizationDomain, BlobRef, ConnectionEpoch, ContentBlock, ContentDigest, Continuation,
-    ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
-    TokenUsage, ToolCallSpec, TurnId, PROVIDER_ATTACHMENT_VERSION,
+    ExecutionOwner, LogicalCallId, ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderCallId,
+    ProviderEvent, ProviderFinishReason, ProviderItemId, ProviderTurnResult, ReplayAttachment,
+    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID, XaiApiDialect},
+    error::{MalformedCorrelationKind, XaiError},
+};
 
 /// Optional callback invoked with live reasoning deltas (`delta.reasoning_content` /
 /// Responses reasoning deltas).
@@ -154,8 +160,8 @@ impl Utf8SseDecoder {
                     if valid_up_to > 0 {
                         let valid_str = std::str::from_utf8(&slice[offset..offset + valid_up_to])
                             .map_err(|e| {
-                                XaiError::MalformedResponse(format!("UTF-8 decode error: {e}"))
-                            })?;
+                            XaiError::MalformedResponse(format!("UTF-8 decode error: {e}"))
+                        })?;
                         self.ingest_str(valid_str, &mut frames);
                         offset += valid_up_to;
                     }
@@ -417,9 +423,8 @@ pub async fn parse_xai_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<XaiTurnOutcome, XaiError> {
-    let payload: Value = serde_json::from_slice(json_bytes).map_err(|e| {
-        XaiError::MalformedResponse(format!("invalid xAI JSON response body: {e}"))
-    })?;
+    let payload: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| XaiError::MalformedResponse(format!("invalid xAI JSON response body: {e}")))?;
 
     if !payload.is_object() {
         return Err(XaiError::MalformedResponse(
@@ -471,8 +476,9 @@ async fn process_chat_sse_frame(
         return Ok(true);
     }
 
-    let payload: Value = serde_json::from_str(trimmed)
-        .map_err(|e| XaiError::MalformedResponse(format!("invalid xAI Chat SSE JSON frame: {e}")))?;
+    let payload: Value = serde_json::from_str(trimmed).map_err(|e| {
+        XaiError::MalformedResponse(format!("invalid xAI Chat SSE JSON frame: {e}"))
+    })?;
     acc.seen_any_frame = true;
 
     if payload.get("error").is_some_and(|e| !e.is_null()) {
@@ -772,10 +778,7 @@ async fn process_responses_sse_frame(
         }
         "response.output_text.annotation.added" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            if let Some(url) = payload
-                .pointer("/annotation/url")
-                .and_then(Value::as_str)
-            {
+            if let Some(url) = payload.pointer("/annotation/url").and_then(Value::as_str) {
                 acc.push_citation(url);
             }
         }
@@ -1211,7 +1214,11 @@ async fn finalize_xai_turn(
         &tool_calls,
     )?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     // Mint ephemeral Continuation for Responses dialect turns.
@@ -1378,7 +1385,10 @@ fn build_replay_attachments(
     let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
 
     let scope = if !citations.is_empty() {
-        format!("turn:{}:xai_citations_and_correlation", ctx.turn_id.as_u64())
+        format!(
+            "turn:{}:xai_citations_and_correlation",
+            ctx.turn_id.as_u64()
+        )
     } else {
         format!("turn:{}:xai_correlation_metadata", ctx.turn_id.as_u64())
     };
@@ -1443,8 +1453,8 @@ pub fn parse_token_usage(val: &Value) -> Option<TokenUsage> {
     }
 
     let input_tokens = prompt_opt.unwrap_or(0);
-    let output_tokens = completion_opt
-        .unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
+    let output_tokens =
+        completion_opt.unwrap_or_else(|| total_opt.unwrap_or(0).saturating_sub(input_tokens));
     let cached_input_tokens = val
         .pointer("/prompt_tokens_details/cached_tokens")
         .or_else(|| val.pointer("/input_tokens_details/cached_tokens"))

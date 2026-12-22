@@ -3,6 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec,
     ConnectionEpoch, ContentBlock, ContentDigest, ContractSlot, MessageRole, ModuleManifest,
@@ -12,24 +20,23 @@ use oms_contracts::{
     ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_xai::{
-    encode_xai_request, parse_xai_sse_chunks, resolve_xai_base_url, resolve_xai_endpoint,
     FallbackReason, FixedClock, LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator,
-    MalformedCorrelationKind, ModelProvider, ParseContext, RequestReplayStrategy, XaiApiDialect,
-    XaiAuthMode, XaiConfig, XaiError, XaiProvider, XaiReasoningEffort, XaiRegion, PROVIDER_ID,
-    PROVIDER_MODULE_ID, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
-    XAI_US_EAST_1_BASE_URL,
+    MalformedCorrelationKind, ModelProvider, PROVIDER_ID, PROVIDER_MODULE_ID, ParseContext,
+    RequestReplayStrategy, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
+    XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiAuthMode, XaiConfig, XaiError, XaiProvider,
+    XaiReasoningEffort, XaiRegion, encode_xai_request, parse_xai_sse_chunks, resolve_xai_base_url,
+    resolve_xai_endpoint,
 };
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, LiveEpochFence, ProtectedSecret,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
 use url::Url;
 
 // ============================================================================
@@ -196,7 +203,10 @@ async fn write_chunked_sse(stream: &mut TcpStream, chunks: &[&[u8]]) {
         .expect("write SSE headers");
     for chunk in chunks {
         let header = format!("{:x}\r\n", chunk.len());
-        stream.write_all(header.as_bytes()).await.expect("chunk len");
+        stream
+            .write_all(header.as_bytes())
+            .await
+            .expect("chunk len");
         stream.write_all(chunk).await.expect("chunk bytes");
         stream.write_all(b"\r\n").await.expect("chunk crlf");
         stream.flush().await.expect("flush chunk");
@@ -213,7 +223,10 @@ async fn write_chunked_sse(stream: &mut TcpStream, chunks: &[&[u8]]) {
 #[test]
 fn regional_url_resolution_and_oauth_override_isolation() {
     assert_eq!(XaiRegion::Default.base_url().unwrap(), XAI_DEFAULT_BASE_URL);
-    assert_eq!(XaiRegion::Default.base_url().unwrap(), "https://api.x.ai/v1");
+    assert_eq!(
+        XaiRegion::Default.base_url().unwrap(),
+        "https://api.x.ai/v1"
+    );
     assert_eq!(
         XaiRegion::UsEast1.base_url().unwrap(),
         XAI_US_EAST_1_BASE_URL
@@ -233,7 +246,10 @@ fn regional_url_resolution_and_oauth_override_isolation() {
 
     // Endpoint resolution for both wire dialects.
     assert_eq!(
-        resolve_xai_endpoint("https://us-east-1.api.x.ai/v1", XaiApiDialect::ChatCompletions),
+        resolve_xai_endpoint(
+            "https://us-east-1.api.x.ai/v1",
+            XaiApiDialect::ChatCompletions
+        ),
         "https://us-east-1.api.x.ai/v1/chat/completions"
     );
     assert_eq!(
@@ -287,16 +303,20 @@ fn regional_url_resolution_and_oauth_override_isolation() {
     );
 
     // 4. Reject embedded URL userinfo & unsupported schemes.
-    assert!(XaiRegion::Custom {
-        base_url: "https://user:pass@api.x.ai/v1".to_owned()
-    }
-    .base_url()
-    .is_err());
-    assert!(XaiRegion::Custom {
-        base_url: "file:///etc/passwd".to_owned()
-    }
-    .base_url()
-    .is_err());
+    assert!(
+        XaiRegion::Custom {
+            base_url: "https://user:pass@api.x.ai/v1".to_owned()
+        }
+        .base_url()
+        .is_err()
+    );
+    assert!(
+        XaiRegion::Custom {
+            base_url: "file:///etc/passwd".to_owned()
+        }
+        .base_url()
+        .is_err()
+    );
 }
 
 // ============================================================================
@@ -400,18 +420,26 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
             ..
         } if id == "chatcmpl-xai-1"
     )));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::UsageUpdate(_))));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ReplayAttachmentProduced(_))));
-    assert!(events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::Completed(_))));
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_)))
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::UsageUpdate(_)))
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ReplayAttachmentProduced(_)))
+    );
+    assert!(
+        events1
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::Completed(_)))
+    );
 
     assert_eq!(outcome1.turn.response_id.as_deref(), Some("chatcmpl-xai-1"));
     assert_eq!(outcome1.turn.finish_reason, ProviderFinishReason::ToolCalls);
@@ -516,10 +544,12 @@ async fn live_streaming_reasoning_content_tool_calls_citations_usage_and_turn2_r
     assert_eq!(body2["messages"][1]["tool_calls"][0]["id"], "call_xai_42");
     assert_eq!(body2["messages"][2]["role"], "tool");
     assert_eq!(body2["messages"][2]["tool_call_id"], "call_xai_42");
-    assert!(body2["messages"][2]["content"]
-        .as_str()
-        .expect("tool content")
-        .contains("19"));
+    assert!(
+        body2["messages"][2]["content"]
+            .as_str()
+            .expect("tool content")
+            .contains("19")
+    );
 }
 
 // ============================================================================
@@ -993,10 +1023,12 @@ async fn b5_http_302_redirect_rejected_fail_closed_with_zero_secret_leakage() {
     let trap_hits_clone = Arc::clone(&trap_hits);
 
     let trap_task = tokio::spawn(async move {
-        if let Ok((mut s, _)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), trap_listener.accept())
-                .await
-                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
+        if let Ok((mut s, _)) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            trap_listener.accept(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ok")))
         {
             trap_hits_clone.fetch_add(1, Ordering::SeqCst);
             let _ = read_http_request(&mut s).await;

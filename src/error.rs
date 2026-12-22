@@ -1,8 +1,9 @@
 //! Error definitions for `oms-provider-xai` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
+use std::fmt;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_sdk::SdkError;
-use std::fmt;
 use thiserror::Error;
 
 /// Classification of an RFC-0001 B4 malformed native tool-call correlation failure.
@@ -106,11 +107,9 @@ impl From<XaiError> for SdkError {
             XaiError::InvalidConfig(msg) | XaiError::InvalidCacheRoutingKey(msg) => {
                 Self::InvalidArgument(msg)
             }
-            XaiError::AuthorizationDomainMismatch { expected, actual } => {
-                Self::CapabilityDenied(format!(
-                    "authorization domain mismatch: expected `{expected}`, got `{actual}`"
-                ))
-            }
+            XaiError::AuthorizationDomainMismatch { expected, actual } => Self::CapabilityDenied(
+                format!("authorization domain mismatch: expected `{expected}`, got `{actual}`"),
+            ),
             XaiError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

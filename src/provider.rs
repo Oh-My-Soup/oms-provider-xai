@@ -3,18 +3,14 @@
 //! endpoints, Chat Completions + Responses wire dialects, Live Search citations, and
 //! RFC-0001 6-identity `x-grok-conv-id` separation (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use crate::config::{
-    Clock, EpochProvider, LogicalCallIdAllocator, StaticEpochProvider, SystemClock, XaiConfig,
-    PROVIDER_ID,
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use crate::encode::{
-    encode_xai_request_with_options, ContributionResolver, EncodeOptions, EncodedXaiRequest,
-};
-use crate::error::XaiError;
-use crate::parse::{
-    extract_error_fields, is_sse_response, parse_xai_body, parse_xai_stream, ParseContext,
-    ThinkingCallback, XaiTurnOutcome,
-};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, ContentBlock, ExecutionOwner, HttpBrokerRequest, LogicalCallId, MessageRole,
@@ -22,10 +18,22 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{
+        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, StaticEpochProvider,
+        SystemClock, XaiConfig,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedXaiRequest, encode_xai_request_with_options,
+    },
+    error::XaiError,
+    parse::{
+        ParseContext, ThinkingCallback, XaiTurnOutcome, extract_error_fields, is_sse_response,
+        parse_xai_body, parse_xai_stream,
+    },
+};
 
 /// xAI Grok streaming provider implementing [`oms_sdk::Provider`] (OMS v2 Slot 1).
 ///

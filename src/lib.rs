@@ -29,27 +29,27 @@ pub mod parse;
 pub mod provider;
 
 pub use config::{
-    resolve_xai_base_url, resolve_xai_endpoint, AtomicEpochProvider, Clock, EpochProvider,
-    EpochSnapshot, FixedClock, LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator,
-    StaticEpochProvider, SystemClock, XaiApiDialect, XaiAuthMode, XaiConfig, XaiReasoningEffort,
-    XaiRegion, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS, DEFAULT_ENCODING_REV,
-    DEFAULT_TIMEOUT_MS, PROVIDER_ID, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    XAI_CHAT_COMPLETIONS_API_FAMILY, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL,
-    XAI_EU_WEST_1_BASE_URL, XAI_RESPONSES_API_FAMILY, XAI_US_EAST_1_BASE_URL,
+    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
+    DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
+    LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
+    PROVIDER_VERSION, StaticEpochProvider, SystemClock, XAI_CHAT_COMPLETIONS_API_FAMILY,
+    XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
+    XAI_RESPONSES_API_FAMILY, XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiAuthMode, XaiConfig,
+    XaiReasoningEffort, XaiRegion, resolve_xai_base_url, resolve_xai_endpoint,
 };
 pub use encode::{
-    build_xai_headers, compute_projection_digest, effective_model, encode_chat_tool_descriptor,
+    ContributionResolver, EncodeOptions, EncodedXaiRequest, FallbackReason,
+    InMemoryContributionResolver, RequestReplayStrategy, build_xai_headers,
+    compute_projection_digest, effective_model, encode_chat_tool_descriptor,
     encode_responses_tool_descriptor, encode_tool_outcome, encode_xai_request,
-    encode_xai_request_with_options, validate_authorization_domain, ContributionResolver,
-    EncodeOptions, EncodedXaiRequest, FallbackReason, InMemoryContributionResolver,
-    RequestReplayStrategy,
+    encode_xai_request_with_options, validate_authorization_domain,
 };
 pub use error::{MalformedCorrelationKind, XaiError};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
-    is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks, parse_xai_stream,
-    ParseContext, SseFrame, ThinkingCallback, Utf8SseDecoder, XaiCallCorrelation,
-    XaiReplayPayload, XaiTurnOutcome,
+    ParseContext, SseFrame, ThinkingCallback, Utf8SseDecoder, XaiCallCorrelation, XaiReplayPayload,
+    XaiTurnOutcome, is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks,
+    parse_xai_stream,
 };
 pub use provider::XaiProvider;

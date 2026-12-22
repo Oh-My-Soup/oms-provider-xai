@@ -3,18 +3,20 @@
 //! 6-identity separation for `x-grok-conv-id` and `AuthorizationDomain`
 //! (RFC-0001 §4.4 Slot 1, R9–R11, B4).
 
-use crate::config::{
-    XaiApiDialect, XaiConfig, PROVIDER_VERSION, XAI_CONVERSATION_HEADER,
-};
-use crate::error::{MalformedCorrelationKind, XaiError};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ConnectionEpoch, ContentBlock, ContentDigest, Continuation,
     ExecutionOwner, InjectionReceipt, LogicalCallId, MessageRole, PromptRegion, ProviderCallId,
     ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome,
     ToolResultBlock,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    config::{PROVIDER_VERSION, XAI_CONVERSATION_HEADER, XaiApiDialect, XaiConfig},
+    error::{MalformedCorrelationKind, XaiError},
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -282,11 +284,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -368,11 +375,8 @@ pub fn encode_xai_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_contributions(
-        plan,
-        &embedded_injection_ids,
-        options.contribution_resolver,
-    );
+    let (system_contributions, developer_contributions) =
+        collect_contributions(plan, &embedded_injection_ids, options.contribution_resolver);
 
     let (body, strategy) = match config.dialect {
         XaiApiDialect::ChatCompletions => {
@@ -421,9 +425,10 @@ fn encode_chat_completions_body(
 ) -> Result<Value, XaiError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
-    if let Some(instr) =
-        build_combined_instructions(config.instructions_override.as_deref(), system_contributions)
-    {
+    if let Some(instr) = build_combined_instructions(
+        config.instructions_override.as_deref(),
+        system_contributions,
+    ) {
         wire_messages.push(json!({
             "role": "system",
             "content": instr,
@@ -473,17 +478,13 @@ fn encode_chat_completions_body(
     }
 
     if let Some(ref search) = config.search_parameters {
-        let search_val =
-            serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
+        let search_val = serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
         body.insert("search_parameters".to_owned(), search_val);
     }
 
     if !plan.tools.is_empty() {
-        let encoded_tools: Vec<Value> = plan
-            .tools
-            .iter()
-            .map(encode_chat_tool_descriptor)
-            .collect();
+        let encoded_tools: Vec<Value> =
+            plan.tools.iter().map(encode_chat_tool_descriptor).collect();
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
@@ -561,9 +562,10 @@ fn encode_responses_body(
         body.insert("previous_response_id".to_owned(), Value::String(prev_id));
     }
 
-    if let Some(instr) =
-        build_combined_instructions(config.instructions_override.as_deref(), system_contributions)
-    {
+    if let Some(instr) = build_combined_instructions(
+        config.instructions_override.as_deref(),
+        system_contributions,
+    ) {
         body.insert("instructions".to_owned(), Value::String(instr));
     }
 
@@ -576,8 +578,7 @@ fn encode_responses_body(
     }
 
     if let Some(ref search) = config.search_parameters {
-        let search_val =
-            serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
+        let search_val = serde_json::to_value(search).map_err(|e| XaiError::Json(e.to_string()))?;
         body.insert("search_parameters".to_owned(), search_val);
     }
 
@@ -681,11 +682,16 @@ fn collect_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
@@ -909,8 +915,7 @@ fn encode_chat_message_slice(
                         );
                     }
                     if !encoded_tool_calls.is_empty() {
-                        asst_obj
-                            .insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
+                        asst_obj.insert("tool_calls".to_owned(), Value::Array(encoded_tool_calls));
                     }
                     out_messages.push(Value::Object(asst_obj));
                 }
