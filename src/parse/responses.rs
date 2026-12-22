@@ -417,7 +417,8 @@ fn ingest_responses_item(
                 raw_item_id,
                 tool_name: name,
                 arguments_buf: String::new(),
-                final_arguments: args,
+                // The event that announces a call has empty arguments. They arrive later.
+                final_arguments: args.filter(|value| !value.is_empty()),
             },
         );
     }

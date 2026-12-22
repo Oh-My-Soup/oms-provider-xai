@@ -808,3 +808,15 @@ async fn a_call_that_the_token_limit_cut_off_does_not_run() {
     let (result, _) = run_frames(XaiApiDialect::ChatCompletions, &[complete]).await;
     assert_eq!(result, Ok(vec![json!({"n": 1})]));
 }
+
+#[tokio::test]
+async fn streamed_arguments_count_after_an_item_with_empty_ones() {
+    let delta = json!({
+        "type": "response.function_call_arguments.delta", "output_index": 0,
+        "delta": "{\"path\":\"a.rs\"}"
+    });
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
+    let frames = [responses_call(""), delta, completed];
+    let (result, _) = run_frames(XaiApiDialect::Responses, &frames).await;
+    assert_eq!(result, Ok(vec![json!({"path": "a.rs"})]));
+}
