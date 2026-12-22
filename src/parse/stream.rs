@@ -31,6 +31,16 @@ pub(super) struct PendingToolCall {
     pub(super) final_arguments: Option<String>,
 }
 
+impl PendingToolCall {
+    /// JSON text of the arguments: the complete ones, or else the parts that arrived.
+    pub(super) fn arguments(&self) -> &str {
+        self.final_arguments
+            .as_deref()
+            .unwrap_or(&self.arguments_buf)
+            .trim()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct XaiStreamAccumulator {
     acknowledged: bool,
