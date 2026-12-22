@@ -815,10 +815,17 @@ async fn streamed_arguments_count_after_an_item_with_empty_ones() {
         "type": "response.function_call_arguments.delta", "output_index": 0,
         "delta": "{\"path\":\"a.rs\"}"
     });
+    let empty_done = json!({
+        "type": "response.function_call_arguments.done", "output_index": 0, "arguments": ""
+    });
     let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
-    let frames = [responses_call(""), delta, completed];
-    let (result, _) = run_frames(XaiApiDialect::Responses, &frames).await;
-    assert_eq!(result, Ok(vec![json!({"path": "a.rs"})]));
+    for frames in [
+        vec![responses_call(""), delta.clone(), completed.clone()],
+        vec![responses_call(""), delta, empty_done, completed],
+    ] {
+        let (result, _) = run_frames(XaiApiDialect::Responses, &frames).await;
+        assert_eq!(result, Ok(vec![json!({"path": "a.rs"})]));
+    }
 }
 
 #[tokio::test]

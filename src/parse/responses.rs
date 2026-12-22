@@ -184,7 +184,11 @@ pub(super) async fn process_responses_sse_frame(
             let item_id = payload.get("item_id").and_then(Value::as_str);
             let idx = resolve_response_tool_index(acc, output_index, item_id)?;
             if let Some(existing) = acc.tool_calls.get_mut(&idx) {
-                if let Some(args) = payload.get("arguments").and_then(Value::as_str) {
+                if let Some(args) = payload
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|args| !args.is_empty())
+                {
                     existing.final_arguments = Some(args.to_owned());
                 }
             }
