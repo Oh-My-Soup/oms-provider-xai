@@ -5,7 +5,7 @@
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -748,6 +748,7 @@ async fn live_search_parameters_encoding_and_citations_replay_attachment() {
         covered_entries: encoded.covered_entries.clone(),
         base_projection_digest: encoded.next_projection_digest.clone(),
         compatibility_key: encoded.compatibility_key.clone(),
+        delivered_injection_ids: BTreeSet::new(),
         authorization_domain: plan.authorization_domain.clone(),
         now_unix_ms: 1_700_300_000_000,
         continuation_ttl_ms: None,
@@ -942,6 +943,7 @@ async fn b4_duplicate_and_empty_native_call_ids_rejected_fail_closed() {
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"xai-b4"),
         compatibility_key: config.compatibility_key_for(&domain).unwrap(),
+        delivered_injection_ids: BTreeSet::new(),
         authorization_domain: domain,
         now_unix_ms: 1_700_300_000_000,
         continuation_ttl_ms: None,
@@ -1138,6 +1140,7 @@ async fn multibyte_utf8_split_across_sse_chunks_and_oms_module_toml_validation()
         covered_entries: vec![1],
         base_projection_digest: ContentDigest::sha256_of(b"xai-utf8"),
         compatibility_key: config.compatibility_key_for(&domain).unwrap(),
+        delivered_injection_ids: BTreeSet::new(),
         authorization_domain: domain,
         now_unix_ms: 1_700_300_000_000,
         continuation_ttl_ms: None,
@@ -1325,6 +1328,7 @@ fn parse_ctx(dialect: XaiApiDialect) -> ParseContext {
             .with_dialect(dialect)
             .compatibility_key_for(&domain)
             .expect("compatibility key"),
+        delivered_injection_ids: BTreeSet::new(),
         authorization_domain: domain,
         now_unix_ms: 1_700_300_000_000,
         continuation_ttl_ms: None,

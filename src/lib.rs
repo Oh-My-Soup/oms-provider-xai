@@ -19,6 +19,8 @@
 //!   `citations` (committed into durable `ReplayAttachment` metadata), and
 //!   `cached_tokens` / `reasoning_tokens` while rejecting duplicate/conflicting/empty native
 //!   call IDs fail-closed.
+//! - **Continuations**: A Responses request sends only what the server does not have, and falls
+//!   back once to the full history when the server lost the previous response.
 //! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls,
 //!   replay attachments or continuation.
 //! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
@@ -28,6 +30,7 @@
 pub mod config;
 pub mod encode;
 pub mod error;
+pub mod model_rules;
 pub mod parse;
 pub mod provider;
 
@@ -48,10 +51,11 @@ pub use encode::{
     encode_xai_request_with_options, validate_authorization_domain,
 };
 pub use error::{MalformedCorrelationKind, XaiError};
+pub use model_rules::{ModelCapabilities, model_family};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{
     ParseContext, ThinkingCallback, XaiCallCorrelation, XaiReplayPayload, XaiTurnOutcome,
     is_sse_response, parse_token_usage, parse_xai_body, parse_xai_sse_chunks, parse_xai_stream,
 };
-pub use provider::XaiProvider;
+pub use provider::{XaiProvider, is_continuation_expired_http_error};

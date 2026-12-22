@@ -1,16 +1,17 @@
 //! Request options, headers, projection digest and the entry points for both dialects.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use oms_contracts::{
-    ConnectionEpoch, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey,
-};
-use oms_provider_support::collect_contributions;
+use oms_contracts::{ConnectionEpoch, ContentDigest, ProviderRequestPlan, ReplayCompatibilityKey};
+use oms_provider_support::{full_history_call_ids, native_call_ids, resolve_request_contributions};
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
 
-use super::{chat::encode_chat_completions_body, responses::encode_responses_body};
+use super::{
+    chat::encode_chat_completions_body,
+    continuation::{ContinuationEval, evaluate_continuation},
+    responses::{ResponsesInput, encode_responses_body},
+};
 use crate::{
     config::{PROVIDER_VERSION, XAI_CONVERSATION_HEADER, XaiApiDialect, XaiConfig},
     error::XaiError,
@@ -21,6 +22,8 @@ pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
+    /// Send the full history even if the plan has a valid continuation.
+    pub force_full_history_fallback: bool,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -29,6 +32,7 @@ impl<'a> EncodeOptions<'a> {
             now_unix_ms,
             expected_connection_epoch: None,
             contribution_resolver: None,
+            force_full_history_fallback: false,
         }
     }
 
@@ -42,6 +46,11 @@ impl<'a> EncodeOptions<'a> {
         resolver: &'a dyn ContributionResolver,
     ) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    pub const fn with_force_full_history_fallback(mut self, force: bool) -> Self {
+        self.force_full_history_fallback = force;
         self
     }
 }
@@ -64,9 +73,17 @@ pub enum FallbackReason {
     MissingPreviousResponseId,
     Expired,
     ConnectionEpochMismatch,
+    /// The continuation does not say which contributions the server has.
+    UnknownContributions,
     AcknowledgedPrefixMismatch,
     ProjectionDigestMismatch,
     EmptyDelta,
+    /// The transcript has replies that are newer than the continuation.
+    StaleTurnLag,
+    /// A new tool result belongs to a call without a native ID.
+    MissingNativeCallId,
+    /// The server no longer has the previous response.
+    ResponseLost,
 }
 
 /// Output of [`encode_xai_request`] / [`encode_xai_request_with_options`].
@@ -90,6 +107,9 @@ pub struct EncodedXaiRequest {
     pub covered_entries: Vec<u64>,
     /// Compatibility key scoping this projection to `plan.authorization_domain`.
     pub compatibility_key: ReplayCompatibilityKey,
+    /// Injection IDs of the contributions that the server has after this request, for
+    /// `Continuation::delivered_injection_ids`.
+    pub delivered_injection_ids: BTreeSet<String>,
 }
 
 /// Resolve the effective xAI model name (`plan.model` falls back to `config.model`).
@@ -187,7 +207,10 @@ pub fn compute_projection_digest(
     Ok(oms_provider_support::compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key_for(&plan.authorization_domain)?,
+        &config.compatibility_key_for_model(
+            &plan.authorization_domain,
+            effective_model(config, plan),
+        )?,
         [
             ("authorization_domain", json!(plan.authorization_domain)),
             ("dialect", json!(config.dialect)),
@@ -219,23 +242,11 @@ pub fn encode_xai_request_with_options(
     validate_authorization_domain(config, plan)?;
 
     let endpoint_url = config.resolved_endpoint_url()?;
-    let compatibility_key = config.compatibility_key_for(&plan.authorization_domain)?;
+    let compatibility_key = config
+        .compatibility_key_for_model(&plan.authorization_domain, effective_model(config, plan))?;
     let headers = build_xai_headers(config, plan)?;
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries)?;
-
-    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
-    for msg in &plan.messages {
-        for block in &msg.content {
-            if let ContentBlock::ToolCall(spec) = block {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    if let Some(ref native_id) = spec.provider_call_id {
-                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
-                    }
-                }
-            }
-        }
-    }
 
     let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
     for msg in &plan.messages {
@@ -244,35 +255,59 @@ pub fn encode_xai_request_with_options(
         }
     }
 
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let evaluation = match config.dialect {
+        XaiApiDialect::ChatCompletions => {
+            ContinuationEval::Fallback(FallbackReason::ChatCompletionsDialect)
+        }
+        XaiApiDialect::Responses => evaluate_continuation(config, plan, options)?,
+    };
+    let (strategy, previous_response_id, delta_start) = match evaluation {
+        ContinuationEval::Valid {
+            previous_response_id,
+            delta_start,
+        } => (
+            RequestReplayStrategy::Continuation,
+            Some(previous_response_id),
+            delta_start,
+        ),
+        ContinuationEval::Fallback(reason) => (
+            RequestReplayStrategy::FullCanonicalReplay { reason },
+            None,
+            0,
+        ),
+    };
+
+    let call_id_by_logical = if strategy == RequestReplayStrategy::Continuation {
+        native_call_ids(&plan.messages)
+    } else {
+        // Calls of providers without native IDs get an ID for this request only.
+        full_history_call_ids(&plan.messages)?
+    };
+
+    let delivered_injection_ids = plan
+        .continuation
+        .as_ref()
+        .filter(|_| strategy == RequestReplayStrategy::Continuation)
+        .and_then(|continuation| continuation.delivered_injection_ids.as_ref());
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        false,
-    );
+        delivered_injection_ids,
+    )?;
 
-    let (body, strategy) = match config.dialect {
+    let body = match config.dialect {
         XaiApiDialect::ChatCompletions => {
-            let body = encode_chat_completions_body(
-                config,
-                plan,
-                &system_contributions,
-                &developer_contributions,
-                &call_id_by_logical,
-            )?;
-            (
-                body,
-                RequestReplayStrategy::FullCanonicalReplay {
-                    reason: FallbackReason::ChatCompletionsDialect,
-                },
-            )
+            encode_chat_completions_body(config, plan, &contributions, &call_id_by_logical)?
         }
         XaiApiDialect::Responses => encode_responses_body(
             config,
             plan,
-            options,
-            &system_contributions,
-            &developer_contributions,
+            &ResponsesInput {
+                previous_response_id,
+                delta_start,
+                contributions: &contributions,
+            },
             &call_id_by_logical,
         )?,
     };
@@ -286,5 +321,6 @@ pub fn encode_xai_request_with_options(
         next_projection_digest,
         covered_entries,
         compatibility_key,
+        delivered_injection_ids: contributions.delivered_injection_ids,
     })
 }

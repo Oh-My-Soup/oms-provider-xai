@@ -10,25 +10,27 @@ use std::sync::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ConnectionEpoch, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult,
+    ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
 };
-use oms_provider_support::{ProjectionOutline, estimate_plan_tokens};
+use oms_provider_support::{
+    ProjectionOutline, ReplayPayloadStore, ResponseBody, estimate_plan_tokens,
+};
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{
-        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, StaticEpochProvider,
-        SystemClock, XaiConfig,
+        Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock, XaiConfig,
     },
     encode::{
-        ContributionResolver, EncodeOptions, EncodedXaiRequest, encode_xai_request_with_options,
+        ContributionResolver, EncodeOptions, EncodedXaiRequest, RequestReplayStrategy,
+        encode_xai_request_with_options,
     },
     error::{ERROR_FORMAT, XaiError},
     parse::{
-        ParseContext, ThinkingCallback, XaiTurnOutcome, is_sse_response, parse_xai_body,
-        parse_xai_stream,
+        ParseContext, ThinkingCallback, XaiFrameParser, XaiTurnOutcome, parse_xai_body_with_store,
     },
 };
 
@@ -48,6 +50,7 @@ pub struct XaiProvider {
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
     thinking_callback: Option<ThinkingCallback>,
+    replay_store: Option<Arc<dyn ReplayPayloadStore>>,
     connection_epoch: AtomicU64,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -66,6 +69,7 @@ impl XaiProvider {
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
             thinking_callback: None,
+            replay_store: None,
             connection_epoch: AtomicU64::new(ConnectionEpoch::initial().as_u64()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -92,6 +96,12 @@ impl XaiProvider {
     /// Attach an optional live [`ThinkingCallback`] invoked on every extracted reasoning delta.
     pub fn with_thinking_callback(mut self, callback: ThinkingCallback) -> Self {
         self.thinking_callback = Some(callback);
+        self
+    }
+
+    /// Keep the payloads of replay attachments in `store`.
+    pub fn with_replay_store(mut self, store: Arc<dyn ReplayPayloadStore>) -> Self {
+        self.replay_store = Some(store);
         self
     }
 
@@ -138,6 +148,10 @@ impl XaiProvider {
             secret_handle: Some(self.config.secret_handle.clone()),
             credential_header: Some("authorization".to_owned()),
             credential_prefix: Some("Bearer ".to_owned()),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -171,36 +185,26 @@ impl XaiProvider {
 
     /// Execute a streaming xAI turn returning both canonical [`ProviderTurnResult`] and
     /// xAI Live Search `citations` / durable `XaiReplayPayload`.
+    ///
+    /// Events are sent as the response arrives. When the server no longer has the previous
+    /// response, the full history is sent once instead, before any event.
     pub async fn stream_turn_detailed(
         &self,
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<XaiTurnOutcome, XaiError> {
-        let now_unix_ms = self.clock.now_unix_ms();
         let conn_epoch = self.connection_epoch();
-
-        let mut encode_opts = EncodeOptions::new(now_unix_ms).with_connection_epoch(conn_epoch);
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-        }
-
-        let encoded = encode_xai_request_with_options(&self.config, &plan, &encode_opts)?;
-        let http_req = self.build_http_request(&encoded)?;
-
-        let http_resp = self
-            .http_broker
-            .execute_http(http_req)
-            .await
-            .map_err(XaiError::Broker)?;
-
-        if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
-            return Err(XaiError::HttpStatus {
-                status: http_resp.status,
-                provider_code,
-                body_excerpt,
+        let mut encoded = self.encode(&plan, false)?;
+        let mut opened = self.open_response(&encoded).await?;
+        let server_lost_response = encoded.strategy == RequestReplayStrategy::Continuation
+            && opened.as_ref().is_err_and(|rejection| {
+                is_continuation_expired_http_error(rejection.status, &rejection.body)
             });
+        if server_lost_response {
+            encoded = self.encode(&plan, true)?;
+            opened = self.open_response(&encoded).await?;
         }
+        let mut response = opened.map_err(HttpRejection::into_error)?;
 
         let parse_ctx = ParseContext {
             dialect: encoded.dialect,
@@ -209,30 +213,68 @@ impl XaiProvider {
             covered_entries: encoded.covered_entries,
             base_projection_digest: encoded.next_projection_digest,
             compatibility_key: encoded.compatibility_key,
+            delivered_injection_ids: encoded.delivered_injection_ids,
             authorization_domain: plan.authorization_domain,
             now_unix_ms: self.clock.now_unix_ms(),
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
+        let thinking_callback = self.thinking_callback.as_ref();
+        let replay_store = self.replay_store.as_deref();
 
-        if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_xai_stream(
-                &http_resp.body,
+        if !response.is_sse().await? {
+            return parse_xai_body_with_store(
+                &response.read_to_end().await?,
                 &parse_ctx,
                 &self.logical_call_ids,
                 &event_tx,
-                self.thinking_callback.as_ref(),
+                thinking_callback,
+                replay_store,
             )
-            .await
-        } else {
-            parse_xai_body(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                &event_tx,
-                self.thinking_callback.as_ref(),
-            )
-            .await
+            .await;
         }
+        let mut parser = XaiFrameParser::new(
+            &parse_ctx,
+            &self.logical_call_ids,
+            &event_tx,
+            thinking_callback,
+            replay_store,
+        );
+        let mut frames = response.into_frames();
+        while let Some(frame) = frames.next_frame().await? {
+            if parser.push(&frame).await? {
+                break;
+            }
+        }
+        parser.finish().await
+    }
+
+    fn encode(
+        &self,
+        plan: &ProviderRequestPlan,
+        force_full_history: bool,
+    ) -> Result<EncodedXaiRequest, XaiError> {
+        let mut options = EncodeOptions::new(self.clock.now_unix_ms())
+            .with_connection_epoch(self.connection_epoch())
+            .with_force_full_history_fallback(force_full_history);
+        if let Some(resolver) = &self.contribution_resolver {
+            options = options.with_contribution_resolver(resolver.as_ref());
+        }
+        encode_xai_request_with_options(&self.config, plan, &options)
+    }
+
+    /// Send the request and wait for the start of the response.
+    async fn open_response(
+        &self,
+        encoded: &EncodedXaiRequest,
+    ) -> Result<Result<ResponseBody, HttpRejection>, XaiError> {
+        let request = self.build_http_request(encoded)?;
+        let response = ResponseBody::new(self.http_broker.execute_http_stream(request).await?);
+        let status = response.status();
+        if (200..300).contains(&status) {
+            return Ok(Ok(response));
+        }
+        let body = response.read_error_body().await;
+        Ok(Err(HttpRejection { status, body }))
     }
 
     /// Execute a streaming xAI turn returning the strongly typed [`XaiError`].
@@ -269,4 +311,37 @@ impl Provider for XaiProvider {
             .await
             .map_err(SdkError::from)
     }
+}
+
+/// Response with an error status.
+struct HttpRejection {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl HttpRejection {
+    fn into_error(self) -> XaiError {
+        let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&self.body);
+        XaiError::HttpStatus {
+            status: self.status,
+            provider_code,
+            body_excerpt,
+        }
+    }
+}
+
+/// Whether an error response means that the server does not have the response of a
+/// `previous_response_id` (RFC-0001 Scenario 12).
+pub fn is_continuation_expired_http_error(status: u16, body: &[u8]) -> bool {
+    if status != 404 && status != 400 {
+        return false;
+    }
+    let (code, message) = ERROR_FORMAT.read_http_error(body);
+    let code = code.unwrap_or_default().to_ascii_lowercase();
+    let message = message.to_ascii_lowercase();
+    code == "previous_response_not_found"
+        || code == "response_not_found"
+        || message.contains("previous_response")
+        || message.contains("previous response")
+        || (status == 404 && (message.contains("not found") || message.contains("expired")))
 }

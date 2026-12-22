@@ -18,6 +18,13 @@ oms-next module enable xai --apply
 
 Chat Completions is used by default. An endpoint ending in `/responses` switches to the Responses API.
 
+## Behavior
+
+- Replies are streamed as they arrive. `timeout_ms` limits the time without new data.
+- With a `/v1/responses` endpoint, later turns send only what the server does not have. If the server lost the previous response, the full history is sent once.
+- A session can continue after a switch from a provider without call IDs. Its calls get an ID of the form `oms_call_<n>` in the request only.
+- Memory is sent as user messages. Only system instructions have the system role.
+
 ## Permissions
 
 - Network: `https://api.x.ai`, `https://us-east-1.api.x.ai`, `https://eu-west-1.api.x.ai`

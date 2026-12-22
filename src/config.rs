@@ -16,7 +16,7 @@ pub use oms_sdk::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::error::XaiError;
+use crate::{error::XaiError, model_rules::model_family};
 
 /// Stable provider identifier returned by [`oms_sdk::Provider::provider_id`].
 pub const PROVIDER_ID: &str = "xai";
@@ -336,7 +336,8 @@ pub struct XaiConfig {
     /// Strip historical thinking blocks when replaying prior assistant turns (default `true`).
     #[serde(default = "default_true")]
     pub strip_thinking_history: bool,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`], together with the model
+    /// family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -574,13 +575,23 @@ impl XaiConfig {
         &self,
         authorization_domain: &AuthorizationDomain,
     ) -> Result<ReplayCompatibilityKey, XaiError> {
+        self.compatibility_key_for_model(authorization_domain, &self.model)
+    }
+
+    /// Like [`Self::compatibility_key_for`], for a request to `model` instead of the configured
+    /// model.
+    pub fn compatibility_key_for_model(
+        &self,
+        authorization_domain: &AuthorizationDomain,
+        model: &str,
+    ) -> Result<ReplayCompatibilityKey, XaiError> {
         let endpoint = self.resolved_endpoint_url()?;
         Ok(ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: self.dialect.api_family().to_owned(),
             endpoint,
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: format!(
                 "{}:domain={}",
                 self.encoding_rev,

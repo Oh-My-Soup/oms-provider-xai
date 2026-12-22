@@ -3,7 +3,8 @@
 use oms_contracts::{ContractError, LogicalCallId};
 pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, SseUtf8Error,
+    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ResponseFrameError, SseUtf8Error,
+    UnresolvedContribution, WireCallIdConflict, scrub_error_label,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -63,6 +64,10 @@ pub enum XaiError {
     #[error("malformed xAI response payload: {0}")]
     MalformedResponse(String),
 
+    /// A prompt contribution of the plan has no stored text.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -96,6 +101,26 @@ impl From<LogicalCallIdsExhausted> for XaiError {
 impl From<SseUtf8Error> for XaiError {
     fn from(error: SseUtf8Error) -> Self {
         Self::MalformedResponse(error.to_string())
+    }
+}
+
+impl From<WireCallIdConflict> for XaiError {
+    fn from(conflict: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateCallId,
+            logical_call_ids: vec![conflict.logical_call_id],
+            native_call_id: Some(scrub_error_label(conflict.call_id.as_str())),
+            detail: conflict.to_string(),
+        }
+    }
+}
+
+impl From<ResponseFrameError> for XaiError {
+    fn from(error: ResponseFrameError) -> Self {
+        match error {
+            ResponseFrameError::Transport(error) => Self::Broker(error),
+            ResponseFrameError::Utf8(error) => error.into(),
+        }
     }
 }
 

@@ -7,7 +7,8 @@ use oms_contracts::{
     ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    encode_tool_outcome, extract_host_call_order, join_instructions, scrub_error_label,
+    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
+    scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
@@ -32,15 +33,14 @@ pub fn encode_chat_tool_descriptor(desc: &ToolDescriptor) -> Value {
 pub(super) fn encode_chat_completions_body(
     config: &XaiConfig,
     plan: &ProviderRequestPlan,
-    system_contributions: &[String],
-    developer_contributions: &[String],
+    contributions: &ResolvedContributions,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
 ) -> Result<Value, XaiError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
     if let Some(instr) = join_instructions(
         config.instructions_override.as_deref(),
-        system_contributions,
+        &contributions.system,
     ) {
         wire_messages.push(json!({
             "role": "system",
@@ -48,17 +48,24 @@ pub(super) fn encode_chat_completions_body(
         }));
     }
 
-    for contrib in developer_contributions {
-        if !contrib.is_empty() {
-            wire_messages.push(json!({
-                "role": "system",
-                "content": contrib,
-            }));
-        }
-    }
+    // xAI treats `developer` as `system`, so memory has the `user` role. Turn-local memory goes
+    // after the earlier exchanges, next to the user message of the turn.
+    let user_message = |text: &String| json!({ "role": "user", "content": text });
+    wire_messages.extend(contributions.prefix.iter().map(user_message));
 
+    let (earlier, current) = plan
+        .messages
+        .split_at_checked(turn_local_position(&plan.messages))
+        .unwrap_or((&plan.messages, &[]));
     encode_chat_message_slice(
-        &plan.messages,
+        earlier,
+        config.strip_thinking_history,
+        call_id_by_logical,
+        &mut wire_messages,
+    )?;
+    wire_messages.extend(contributions.turn_local.iter().map(user_message));
+    encode_chat_message_slice(
+        current,
         config.strip_thinking_history,
         call_id_by_logical,
         &mut wire_messages,
@@ -217,9 +224,9 @@ fn encode_chat_message_slice(
 
                 let mut encoded_tool_calls: Vec<Value> = Vec::with_capacity(function_calls.len());
                 for spec in function_calls {
-                    let native_call_id = spec
-                        .provider_call_id
-                        .as_ref()
+                    let native_call_id = call_id_by_logical
+                        .get(&spec.logical_call_id)
+                        .or(spec.provider_call_id.as_ref())
                         .map(|id| id.as_str().trim())
                         .filter(|id| !id.is_empty())
                         .ok_or_else(|| XaiError::MalformedNativeCorrelation {

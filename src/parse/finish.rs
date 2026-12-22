@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    BlobRef, ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
+    ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
+    ReplayPayloadStore,
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
-    scrub_error_label,
+    scrub_error_label, store_verified_payload,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -27,6 +28,7 @@ pub(super) async fn finalize_xai_turn(
     mut acc: XaiStreamAccumulator,
     ctx: &ParseContext,
     event_tx: &mpsc::Sender<ProviderEvent>,
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<XaiTurnOutcome, XaiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -190,6 +192,7 @@ pub(super) async fn finalize_xai_turn(
         &acc.reasoning_buf,
         &citations,
         &tool_calls,
+        replay_store,
     )?;
     for att in &replay_attachments {
         send_event(
@@ -207,6 +210,7 @@ pub(super) async fn finalize_xai_turn(
             previous_response_id: Some(resp_id.clone()),
             acknowledged_input: ctx.covered_entries.clone(),
             projection_digest: ctx.base_projection_digest.clone(),
+            delivered_injection_ids: Some(ctx.delivered_injection_ids.clone()),
             expires_at_unix_ms: ctx
                 .continuation_ttl_ms
                 .map(|ttl| ctx.now_unix_ms.saturating_add(ttl)),
@@ -298,6 +302,7 @@ fn build_replay_attachments(
     reasoning_text: &str,
     citations: &[String],
     tool_calls: &[ToolCallSpec],
+    replay_store: Option<&dyn ReplayPayloadStore>,
 ) -> Result<(Vec<ReplayAttachment>, Option<XaiReplayPayload>), XaiError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
@@ -342,8 +347,7 @@ fn build_replay_attachments(
     };
 
     let bytes = serde_json::to_vec(&payload).map_err(|error| XaiError::Json(error.to_string()))?;
-    let digest = ContentDigest::sha256_of(&bytes);
-    let payload_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
+    let payload_ref = store_verified_payload(replay_store, bytes)?;
 
     let scope = if citations.is_empty() {
         format!("turn:{}:xai_correlation_metadata", ctx.turn_id.as_u64())

@@ -7,15 +7,12 @@ use oms_contracts::{
     ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    encode_tool_outcome, extract_host_call_order, join_instructions, scrub_error_label,
+    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
+    scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
-use super::{
-    continuation::{ContinuationEval, evaluate_continuation},
-    request::{EncodeOptions, RequestReplayStrategy, effective_model},
-    tool_results::order_native_tool_results,
-};
+use super::{request::effective_model, tool_results::order_native_tool_results};
 use crate::{
     config::XaiConfig,
     error::{MalformedCorrelationKind, XaiError},
@@ -31,66 +28,55 @@ pub fn encode_responses_tool_descriptor(desc: &ToolDescriptor) -> Value {
     })
 }
 
+/// What a Responses request sends besides the plan.
+pub(super) struct ResponsesInput<'a> {
+    /// Response to continue, or `None` to send the full history.
+    pub(super) previous_response_id: Option<String>,
+    /// Index of the first message to send.
+    pub(super) delta_start: usize,
+    pub(super) contributions: &'a ResolvedContributions,
+}
+
 pub(super) fn encode_responses_body(
     config: &XaiConfig,
     plan: &ProviderRequestPlan,
-    options: &EncodeOptions<'_>,
-    system_contributions: &[String],
-    developer_contributions: &[String],
+    input: &ResponsesInput<'_>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-) -> Result<(Value, RequestReplayStrategy), XaiError> {
-    let evaluation = evaluate_continuation(config, plan, options)?;
-
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "`evaluate_continuation` only returns `Valid` when `delta_start_index < messages.len()`"
-    )]
-    let (previous_response_id, message_slice, strategy) = match evaluation {
-        ContinuationEval::Valid {
-            previous_response_id,
-            delta_start_index,
-        } => (
-            Some(previous_response_id),
-            &plan.messages[delta_start_index..],
-            RequestReplayStrategy::Continuation,
-        ),
-        ContinuationEval::Fallback(reason) => (
-            None,
-            plan.messages.as_slice(),
-            RequestReplayStrategy::FullCanonicalReplay { reason },
-        ),
+) -> Result<Value, XaiError> {
+    // xAI treats `developer` as `system`, so memory has the `user` role. Turn-local memory goes
+    // after the earlier exchanges, next to the user message of the turn.
+    let user_message = |text: &String| {
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": text }],
+        })
     };
+    let mut input_items: Vec<Value> = input
+        .contributions
+        .prefix
+        .iter()
+        .map(user_message)
+        .collect();
 
-    let mut input_items: Vec<Value> = Vec::new();
-    if previous_response_id.is_none() {
-        for contrib in developer_contributions {
-            if !contrib.is_empty() {
-                input_items.push(json!({
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{ "type": "input_text", "text": contrib }],
-                }));
-            }
-        }
-    }
-
-    // Determine expected host call order from the preceding assistant message when in delta mode.
-    let prior_expected_order = if previous_response_id.is_some() {
-        let ack_len = plan.messages.len().saturating_sub(message_slice.len());
-        plan.messages
-            .iter()
-            .take(ack_len)
-            .rev()
-            .find(|msg| msg.role == MessageRole::Assistant)
-            .map_or_default(extract_host_call_order)
-    } else {
-        Vec::new()
-    };
-
+    let (known, new) = plan
+        .messages
+        .split_at_checked(input.delta_start)
+        .unwrap_or((&[], plan.messages.as_slice()));
+    let (earlier, current) = new
+        .split_at_checked(turn_local_position(new))
+        .unwrap_or((new, &[]));
     encode_responses_message_slice(
-        message_slice,
+        earlier,
         call_id_by_logical,
-        prior_expected_order,
+        last_call_order(known),
+        &mut input_items,
+    )?;
+    input_items.extend(input.contributions.turn_local.iter().map(user_message));
+    encode_responses_message_slice(
+        current,
+        call_id_by_logical,
+        last_call_order(earlier),
         &mut input_items,
     )?;
 
@@ -102,13 +88,16 @@ pub(super) fn encode_responses_body(
     body.insert("input".to_owned(), Value::Array(input_items));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
 
-    if let Some(prev_id) = previous_response_id {
-        body.insert("previous_response_id".to_owned(), Value::String(prev_id));
+    if let Some(prev_id) = &input.previous_response_id {
+        body.insert(
+            "previous_response_id".to_owned(),
+            Value::String(prev_id.clone()),
+        );
     }
 
     if let Some(instr) = join_instructions(
         config.instructions_override.as_deref(),
-        system_contributions,
+        &input.contributions.system,
     ) {
         body.insert("instructions".to_owned(), Value::String(instr));
     }
@@ -136,7 +125,16 @@ pub(super) fn encode_responses_body(
         body.insert("tools".to_owned(), Value::Array(encoded_tools));
     }
 
-    Ok((Value::Object(body), strategy))
+    Ok(Value::Object(body))
+}
+
+/// Call order of the last assistant message. Results in the messages that follow must have it, also
+/// when the server has that message.
+fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<ProviderCallId>)> {
+    messages
+        .iter()
+        .rfind(|msg| msg.role == MessageRole::Assistant)
+        .map_or_default(extract_host_call_order)
 }
 
 fn encode_responses_message_slice(
@@ -266,9 +264,9 @@ fn encode_responses_message_slice(
                 }
 
                 for spec in function_calls {
-                    let native_call_id = spec
-                        .provider_call_id
-                        .as_ref()
+                    let native_call_id = call_id_by_logical
+                        .get(&spec.logical_call_id)
+                        .or(spec.provider_call_id.as_ref())
                         .map(|id| id.as_str().trim())
                         .filter(|id| !id.is_empty())
                         .ok_or_else(|| XaiError::MalformedNativeCorrelation {

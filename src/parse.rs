@@ -4,6 +4,8 @@
 //! recorded into durable `ReplayAttachment` metadata, `cached_tokens` / `reasoning_tokens`
 //! accounting, and RFC-0001 B4 native tool-call correlation enforcement.
 
+use std::collections::BTreeSet;
+
 use oms_contracts::{
     AuthorizationDomain, ConnectionEpoch, ContentDigest, ExecutionOwner, LogicalCallId,
     ProviderCallId, ProviderItemId, ProviderTurnResult, ReplayCompatibilityKey, TurnId,
@@ -20,6 +22,7 @@ mod finish;
 mod responses;
 mod stream;
 
+pub(crate) use stream::{XaiFrameParser, parse_xai_body_with_store};
 pub use stream::{parse_xai_body, parse_xai_sse_chunks, parse_xai_stream};
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral
@@ -32,6 +35,8 @@ pub struct ParseContext {
     pub covered_entries: Vec<u64>,
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
+    /// Injection IDs of the contributions that the server has after the request.
+    pub delivered_injection_ids: BTreeSet<String>,
     pub authorization_domain: AuthorizationDomain,
     pub now_unix_ms: u64,
     pub continuation_ttl_ms: Option<u64>,
