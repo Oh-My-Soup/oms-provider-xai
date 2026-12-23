@@ -41,6 +41,16 @@ impl PendingToolCall {
     }
 }
 
+/// How a stream ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplyEnd {
+    #[default]
+    Normal,
+    /// `[DONE]` came without a finish reason or a final response event, so nothing says that the
+    /// calls are complete.
+    OnlyDoneMarker,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct XaiStreamAccumulator {
     acknowledged: bool,
@@ -55,6 +65,7 @@ pub(super) struct XaiStreamAccumulator {
     pub(super) refusal_buf: String,
     pub(super) had_refusal: bool,
     pub(super) seen_any_frame: bool,
+    pub(super) reply_end: ReplyEnd,
 }
 
 impl XaiStreamAccumulator {

@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use super::{
     ParseContext, XaiCallCorrelation, XaiReplayPayload, XaiTurnOutcome,
-    stream::{PendingToolCall, XaiStreamAccumulator, send_event},
+    stream::{PendingToolCall, ReplyEnd, XaiStreamAccumulator, send_event},
 };
 use crate::{
     config::{PROVIDER_MODULE_ID, XaiApiDialect},
@@ -243,25 +243,30 @@ pub(super) async fn finalize_xai_turn(
     })
 }
 
-/// Refuse a reply that the token limit ended inside the arguments of its last call, so that the
-/// call never runs with a part of them.
+/// Refuse a reply that ended inside the arguments of a call, so that the call never runs with a
+/// part of them.
 ///
 /// Arguments are a JSON object, so a part of them is empty or not valid JSON.
 fn reject_cut_off_call(acc: &XaiStreamAccumulator) -> Result<(), XaiError> {
-    let Some(last_call) = acc.tool_calls.values().next_back() else {
-        return Ok(());
+    // The token limit can only cut off the last call. When only `[DONE]` ended the reply, any call
+    // can lack its arguments.
+    let unconfirmed_calls = if acc.reply_end == ReplyEnd::OnlyDoneMarker {
+        acc.tool_calls.len()
+    } else {
+        usize::from(matches!(
+            acc.finish_reason_raw.as_deref(),
+            Some("length" | "max_tokens")
+        ))
     };
-    let is_cut_off = matches!(
-        acc.finish_reason_raw.as_deref(),
-        Some("length" | "max_tokens")
-    );
-    if !is_cut_off || serde_json::from_str::<IgnoredAny>(last_call.arguments()).is_ok() {
-        return Ok(());
+    for call in acc.tool_calls.values().rev().take(unconfirmed_calls) {
+        if serde_json::from_str::<IgnoredAny>(call.arguments()).is_err() {
+            return Err(XaiError::MalformedResponse(format!(
+                "the reply ended inside the arguments of tool call `{}`, so no call was run",
+                scrub_error_label(&call.tool_name)
+            )));
+        }
     }
-    Err(XaiError::MalformedResponse(format!(
-        "the token limit ended the reply inside the arguments of tool call `{}`, so no call was run",
-        scrub_error_label(&last_call.tool_name)
-    )))
+    Ok(())
 }
 
 /// RFC-0001 B4: each host-owned call of the batch needs a valid native `id` of its own.
