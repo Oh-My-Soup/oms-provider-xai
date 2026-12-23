@@ -701,18 +701,28 @@ fn a_new_recall_is_sent_after_the_older_history() {
     }
 }
 
+fn sse_frames(frames: &[Value]) -> String {
+    let frames: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    frames.concat()
+}
+
 /// Run one turn whose reply is `frames` and then the end of the connection.
 async fn run_frames(
     dialect: XaiApiDialect,
     frames: &[Value],
 ) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
+    run_body(dialect, &sse_frames(frames)).await
+}
+
+async fn run_body(
+    dialect: XaiApiDialect,
+    body: &str,
+) -> (Result<Vec<Value>, String>, Vec<ProviderEvent>) {
     let broker = Arc::new(ScriptedBroker::default());
-    let frames: Vec<String> = frames
-        .iter()
-        .map(|frame| format!("data: {frame}\n\n"))
-        .collect();
-    let chunks: Vec<&[u8]> = frames.iter().map(String::as_bytes).collect();
-    broker.respond(200, &chunks);
+    broker.respond(200, &[body.as_bytes()]);
     let provider = match dialect {
         XaiApiDialect::ChatCompletions => provider(&broker),
         XaiApiDialect::Responses => responses_provider(&broker),
@@ -851,4 +861,93 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     let message = config.validate().unwrap_err().to_string();
     assert!(message.contains("invalid xAI base_url"), "{message}");
     assert!(!message.contains("hunter"), "{message}");
+}
+
+#[tokio::test]
+async fn arguments_that_arrive_before_their_call_are_kept() {
+    let arguments = "{\"path\":\"a.rs\"}";
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
+    for (key, value) in [("output_index", json!(0)), ("item_id", json!("fc_1"))] {
+        let mut added = json!({
+            "type": "response.output_item.added",
+            "item": {
+                "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read_file",
+                "arguments": ""
+            }
+        });
+        let mut delta = json!({
+            "type": "response.function_call_arguments.delta", "delta": arguments
+        });
+        let mut done = json!({
+            "type": "response.function_call_arguments.done", "arguments": arguments
+        });
+        for event in [&mut added, &mut delta, &mut done] {
+            event[key] = value.clone();
+        }
+        for early in [delta, done] {
+            for frames in [
+                [early.clone(), added.clone(), completed.clone()],
+                [added.clone(), early.clone(), completed.clone()],
+            ] {
+                let (result, _) = run_frames(XaiApiDialect::Responses, &frames).await;
+                assert_eq!(result, Ok(vec![json!({"path": "a.rs"})]), "{frames:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_done_marker_without_the_final_response_runs_only_complete_calls() {
+    let run = async |frames: &[Value]| {
+        let body = sse_frames(frames) + "data: [DONE]\n\n";
+        run_body(XaiApiDialect::Responses, &body).await
+    };
+    let mut second = responses_call("{}");
+    second["output_index"] = json!(1);
+    second["item"]["id"] = json!("fc_2");
+    second["item"]["call_id"] = json!("call_2");
+    for frames in [vec![responses_call("")], vec![responses_call(""), second]] {
+        let (result, events) = run(&frames).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("inside the arguments"), "{error}");
+        assert!(!has_finished(&events));
+    }
+
+    // A call without arguments is complete when the final response says so.
+    let completed = json!({"type": "response.completed", "response": {"id": "resp_1"}});
+    for frames in [
+        vec![responses_call("{}")],
+        vec![responses_call(""), completed],
+    ] {
+        let (result, _) = run(&frames).await;
+        assert_eq!(result, Ok(vec![json!({})]));
+    }
+
+    let hello = json!({"type": "response.output_text.delta", "delta": "Hello"});
+    let (result, events) = run(&[hello]).await;
+    assert_eq!(result, Ok(Vec::new()));
+    assert!(has_finished(&events));
+}
+
+#[tokio::test]
+async fn a_chat_reply_without_a_finish_reason_runs_only_complete_calls() {
+    let run = async |frames: &[Value]| {
+        let body = sse_frames(frames) + "data: [DONE]\n\n";
+        run_body(XaiApiDialect::ChatCompletions, &body).await
+    };
+    let mut second = chat_call("{}", None);
+    second["choices"][0]["delta"]["tool_calls"][0]["index"] = json!(1);
+    second["choices"][0]["delta"]["tool_calls"][0]["id"] = json!("call_2");
+    for frames in [vec![chat_call("", None)], vec![chat_call("", None), second]] {
+        let (result, events) = run(&frames).await;
+        let error = result.unwrap_err();
+        assert!(error.contains("inside the arguments"), "{error}");
+        assert!(!has_finished(&events));
+    }
+
+    // Complete arguments need no finish reason, and empty ones count when there is one.
+    for frame in [chat_call("{}", None), chat_call("", Some("tool_calls"))] {
+        let (result, _) = run(&[frame]).await;
+        assert_eq!(result, Ok(vec![json!({})]));
+    }
 }

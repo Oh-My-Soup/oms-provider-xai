@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use super::{
     ParseContext,
     stream::{
-        PendingToolCall, XaiStreamAccumulator, emit_thinking_delta, ensure_acknowledged,
+        PendingToolCall, ReplyEnd, XaiStreamAccumulator, emit_thinking_delta, ensure_acknowledged,
         send_event, wire_index,
     },
 };
@@ -31,6 +31,10 @@ pub(super) async fn process_chat_sse_frame(
     }
     if trimmed == "[DONE]" {
         acc.seen_any_frame = true;
+        // Some servers leave out the finish reason, and then only complete arguments count.
+        if acc.finish_reason_raw.is_none() {
+            acc.reply_end = ReplyEnd::OnlyDoneMarker;
+        }
         return Ok(true);
     }
 

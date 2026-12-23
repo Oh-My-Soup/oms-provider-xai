@@ -1,5 +1,7 @@
 //! Responses (`/v1/responses`) wire parser.
 
+use std::collections::btree_map::Entry;
+
 use oms_contracts::ProviderEvent;
 use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage, scrub_error_label};
 use serde_json::Value;
@@ -8,7 +10,7 @@ use tokio::sync::mpsc;
 use super::{
     ParseContext,
     stream::{
-        PendingToolCall, XaiStreamAccumulator, emit_thinking_delta, ensure_acknowledged,
+        PendingToolCall, ReplyEnd, XaiStreamAccumulator, emit_thinking_delta, ensure_acknowledged,
         send_event, wire_index,
     },
 };
@@ -31,6 +33,7 @@ pub(super) async fn process_responses_sse_frame(
     }
     if trimmed == "[DONE]" {
         acc.seen_any_frame = true;
+        acc.reply_end = ReplyEnd::OnlyDoneMarker;
         return Ok(true);
     }
 
@@ -132,42 +135,15 @@ pub(super) async fn process_responses_sse_frame(
         }
         "response.function_call_arguments.delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
             let delta = payload.get("delta").and_then(Value::as_str).unwrap_or("");
-
-            let idx = resolve_response_tool_index(acc, output_index, item_id)?;
-            let logical_id = if let Some(existing) = acc.tool_calls.get_mut(&idx) {
-                existing.arguments_buf.push_str(delta);
-                existing.logical_call_id
-            } else {
-                let logical_call_id = id_alloc.allocate()?;
-                if let Some(iid) = item_id {
-                    acc.item_id_to_index.insert(iid.to_owned(), idx);
-                }
-                acc.tool_calls.insert(
-                    idx,
-                    PendingToolCall {
-                        logical_call_id,
-                        raw_call_id: None,
-                        raw_item_id: item_id.map(ToOwned::to_owned),
-                        tool_name: String::new(),
-                        arguments_buf: delta.to_owned(),
-                        final_arguments: None,
-                    },
-                );
-                logical_call_id
-            };
-
+            let call = pending_call(acc, &payload, id_alloc)?;
+            call.arguments_buf.push_str(delta);
+            let logical_call_id = call.logical_call_id;
             if !delta.is_empty() {
                 send_event(
                     event_tx,
                     ProviderEvent::ToolCallArgumentsDelta {
-                        logical_call_id: logical_id,
+                        logical_call_id,
                         delta_json: delta.to_owned(),
                     },
                 )
@@ -176,21 +152,13 @@ pub(super) async fn process_responses_sse_frame(
         }
         "response.function_call_arguments.done" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
-            let output_index = payload
-                .get("output_index")
-                .and_then(Value::as_u64)
-                .map(wire_index)
-                .transpose()?;
-            let item_id = payload.get("item_id").and_then(Value::as_str);
-            let idx = resolve_response_tool_index(acc, output_index, item_id)?;
-            if let Some(existing) = acc.tool_calls.get_mut(&idx) {
-                if let Some(args) = payload
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|args| !args.is_empty())
-                {
-                    existing.final_arguments = Some(args.to_owned());
-                }
+            let call = pending_call(acc, &payload, id_alloc)?;
+            if let Some(args) = payload
+                .get("arguments")
+                .and_then(Value::as_str)
+                .filter(|args| !args.is_empty())
+            {
+                call.final_arguments = Some(args.to_owned());
             }
         }
         "response.completed" | "response.incomplete" => {
@@ -322,6 +290,39 @@ fn resolve_response_tool_index(
         }
     }
     output_index.map_or_else(|| acc.next_tool_index(), Ok)
+}
+
+/// The call that an argument event names. Its arguments can arrive before the event that
+/// announces it, so an unknown call is created here.
+fn pending_call<'a>(
+    acc: &'a mut XaiStreamAccumulator,
+    payload: &Value,
+    id_alloc: &LogicalCallIdAllocator,
+) -> Result<&'a mut PendingToolCall, XaiError> {
+    let output_index = payload
+        .get("output_index")
+        .and_then(Value::as_u64)
+        .map(wire_index)
+        .transpose()?;
+    let item_id = payload.get("item_id").and_then(Value::as_str);
+    let idx = resolve_response_tool_index(acc, output_index, item_id)?;
+    match acc.tool_calls.entry(idx) {
+        Entry::Occupied(occ) => Ok(occ.into_mut()),
+        Entry::Vacant(vac) => {
+            let logical_call_id = id_alloc.allocate()?;
+            if let Some(iid) = item_id {
+                acc.item_id_to_index.insert(iid.to_owned(), idx);
+            }
+            Ok(vac.insert(PendingToolCall {
+                logical_call_id,
+                raw_call_id: None,
+                raw_item_id: item_id.map(ToOwned::to_owned),
+                tool_name: String::new(),
+                arguments_buf: String::new(),
+                final_arguments: None,
+            }))
+        }
+    }
 }
 
 fn ingest_responses_item(
