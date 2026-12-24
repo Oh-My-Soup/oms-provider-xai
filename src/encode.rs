@@ -3,7 +3,10 @@
 //! 6-identity separation for `x-grok-conv-id` and `AuthorizationDomain`
 //! (RFC-0001 §4.4 Slot 1, R9–R11, B4).
 
-pub use oms_provider_support::encode_tool_outcome;
+pub use oms_provider_support::{
+    EncodedImageBlock, ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, encode_tool_outcome,
+};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 
 mod chat;

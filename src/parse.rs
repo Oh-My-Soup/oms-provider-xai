@@ -22,7 +22,8 @@ mod finish;
 mod responses;
 mod stream;
 
-pub(crate) use stream::{XaiFrameParser, parse_xai_body_with_store};
+pub(crate) use finish::StagedTurnOutcome;
+pub(crate) use stream::{XaiFrameParser, parse_xai_body_staged};
 pub use stream::{parse_xai_body, parse_xai_sse_chunks, parse_xai_stream};
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral

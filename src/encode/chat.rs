@@ -3,16 +3,20 @@
 use std::collections::HashMap;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
-    ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, SamplingParams, ToolCallSpec,
+    ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
-    scrub_error_label, turn_local_position,
+    ImagePayloadResolver, ResolvedContributions, encode_tool_outcome, extract_host_call_order,
+    join_instructions, scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
-use super::{request::effective_model, tool_results::order_native_tool_results};
+use super::{
+    request::{effective_model, encode_image_ref, wire_service_tier},
+    tool_results::order_native_tool_results,
+};
 use crate::{
     config::XaiConfig,
     error::{MalformedCorrelationKind, XaiError},
@@ -35,6 +39,8 @@ pub(super) fn encode_chat_completions_body(
     plan: &ProviderRequestPlan,
     contributions: &ResolvedContributions,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    image_resolver: Option<&dyn ImagePayloadResolver>,
+    model_options: Option<&ModelRequestOptions>,
 ) -> Result<Value, XaiError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
@@ -61,6 +67,7 @@ pub(super) fn encode_chat_completions_body(
         earlier,
         config.strip_thinking_history,
         call_id_by_logical,
+        image_resolver,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
@@ -68,6 +75,7 @@ pub(super) fn encode_chat_completions_body(
         current,
         config.strip_thinking_history,
         call_id_by_logical,
+        image_resolver,
         &mut wire_messages,
     )?;
 
@@ -86,9 +94,34 @@ pub(super) fn encode_chat_completions_body(
         );
     }
 
-    if let Some(max_tokens) = config.max_output_tokens {
+    let sampling = model_options.and_then(|opts| opts.sampling.as_ref());
+
+    let effective_max_tokens = sampling
+        .and_then(SamplingParams::max_output_tokens)
+        .or(config.max_output_tokens);
+    if let Some(max_tokens) = effective_max_tokens {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
     }
+
+    if let Some(sampling) = sampling {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        if !sampling.stop_sequences().is_empty() {
+            body.insert("stop".to_owned(), json!(sampling.stop_sequences()));
+        }
+        // `top_k` is validated fail-closed by `ModelRequestOptions::validate`, but omitted on the
+        // wire because xAI's OpenAI-compatible Chat Completions API does not accept `top_k`.
+    }
+
+    if let Some(tier) = model_options.and_then(|opts| wire_service_tier(opts.service_tier)) {
+        body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+    }
+    // `CacheRetention` is validated on `ModelRequestOptions`; xAI manages prompt caching
+    // automatically via prefix matching and `x-grok-conv-id` (strictly from `cache_routing_key`).
 
     if let Some(effort) = config.reasoning_effort {
         body.insert(
@@ -112,10 +145,16 @@ pub(super) fn encode_chat_completions_body(
     Ok(Value::Object(body))
 }
 
+enum ChatContentPart {
+    Text(String),
+    Image(Value),
+}
+
 fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
     strip_thinking_history: bool,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    image_resolver: Option<&dyn ImagePayloadResolver>,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), XaiError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
@@ -130,13 +169,14 @@ fn encode_chat_message_slice(
                     "system"
                 };
 
-                let mut text_segments: Vec<String> = Vec::new();
+                let mut parts: Vec<ChatContentPart> = Vec::new();
+                let mut has_images = false;
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            text_segments.push(text.clone());
+                            parts.push(ChatContentPart::Text(text.clone()));
                         }
                         ContentBlock::Text { .. }
                         | ContentBlock::Reasoning { .. }
@@ -145,7 +185,11 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
+                            parts.push(ChatContentPart::Image(
+                                encoded.to_openai_chat_image_url_block(),
+                            ));
+                            has_images = true;
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -153,11 +197,12 @@ fn encode_chat_message_slice(
                             label,
                         } => {
                             let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_segments
-                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                            parts.push(ChatContentPart::Text(format!(
+                                "[artifact: {display_label} ({media_type})]"
+                            )));
                         }
                         ContentBlock::Redacted { reason, .. } => {
-                            text_segments.push(format!("[redacted: {reason}]"));
+                            parts.push(ChatContentPart::Text(format!("[redacted: {reason}]")));
                         }
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
@@ -165,7 +210,28 @@ fn encode_chat_message_slice(
                     }
                 }
 
-                if !text_segments.is_empty() || inline_tool_results.is_empty() {
+                if has_images {
+                    let wire_parts: Vec<Value> = parts
+                        .into_iter()
+                        .map(|part| match part {
+                            ChatContentPart::Text(text) => {
+                                json!({ "type": "text", "text": text })
+                            }
+                            ChatContentPart::Image(image_block) => image_block,
+                        })
+                        .collect();
+                    out_messages.push(json!({
+                        "role": role_str,
+                        "content": wire_parts,
+                    }));
+                } else if !parts.is_empty() || inline_tool_results.is_empty() {
+                    let text_segments: Vec<String> = parts
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            ChatContentPart::Text(text) => Some(text),
+                            ChatContentPart::Image(_) => None,
+                        })
+                        .collect();
                     out_messages.push(json!({
                         "role": role_str,
                         "content": text_segments.join("\n"),

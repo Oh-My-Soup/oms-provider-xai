@@ -1,10 +1,12 @@
 //! Error definitions for `oms-provider-xai` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
 use oms_contracts::{ContractError, LogicalCallId};
-pub use oms_provider_support::call_correlation::MalformedCorrelationKind;
 use oms_provider_support::{
     ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ResponseFrameError, SseUtf8Error,
     UnresolvedContribution, WireCallIdConflict, scrub_error_label,
+};
+pub use oms_provider_support::{
+    call_correlation::MalformedCorrelationKind, media::ImageEncodeError,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -67,6 +69,10 @@ pub enum XaiError {
     /// A prompt contribution of the plan has no stored text.
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
+
+    /// Multimodal inline image validation, resolution, or wire encoding failure.
+    #[error("image payload encoding failed: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
 
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
@@ -132,6 +138,15 @@ impl From<XaiError> for SdkError {
             XaiError::InvalidConfig(msg) | XaiError::InvalidCacheRoutingKey(msg) => {
                 Self::InvalidArgument(msg)
             }
+            XaiError::ImageEncode(ref image_err) => match image_err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(image_err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::DigestMismatch(_) => {
+                    Self::InvalidArgument(image_err.to_string())
+                }
+            },
             XaiError::AuthorizationDomainMismatch { expected, actual } => Self::CapabilityDenied(
                 format!("authorization domain mismatch: expected `{expected}`, got `{actual}`"),
             ),

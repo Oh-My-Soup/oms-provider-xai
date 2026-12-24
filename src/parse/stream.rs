@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::{
     ParseContext, XaiTurnOutcome,
     chat::{ingest_chat_chunk, process_chat_sse_frame},
-    finish::finalize_xai_turn,
+    finish::{StagedTurnOutcome, finalize_xai_turn_staged},
     responses::{ingest_responses_object, process_responses_sse_frame},
 };
 use crate::{
@@ -189,11 +189,85 @@ where
     parser.finish().await
 }
 
+/// Tracks `RequestAcknowledged` deferral and whether any observable assistant delta has been
+/// emitted downstream during a single streaming attempt (`R9`, `R13`).
+pub(super) struct AttemptEventSink<'a> {
+    event_tx: &'a mpsc::Sender<ProviderEvent>,
+    defer_acknowledgement: bool,
+    pending_ack: Option<ProviderEvent>,
+    ack_sent: bool,
+    emitted_any_delta: bool,
+}
+
+impl<'a> AttemptEventSink<'a> {
+    pub(super) const fn new_immediate(event_tx: &'a mpsc::Sender<ProviderEvent>) -> Self {
+        Self {
+            event_tx,
+            defer_acknowledgement: false,
+            pending_ack: None,
+            ack_sent: false,
+            emitted_any_delta: false,
+        }
+    }
+
+    pub(super) const fn new_retry_aware(event_tx: &'a mpsc::Sender<ProviderEvent>) -> Self {
+        Self {
+            event_tx,
+            defer_acknowledgement: true,
+            pending_ack: None,
+            ack_sent: false,
+            emitted_any_delta: false,
+        }
+    }
+
+    pub(super) const fn emitted_any_delta(&self) -> bool {
+        self.emitted_any_delta
+    }
+
+    pub(super) fn take_pending_ack(&mut self) -> Option<ProviderEvent> {
+        self.pending_ack.take()
+    }
+
+    pub(super) const fn sender(&self) -> &'a mpsc::Sender<ProviderEvent> {
+        self.event_tx
+    }
+
+    pub(super) async fn note_acknowledged(
+        &mut self,
+        response_id: Option<String>,
+        acknowledged_at_unix_ms: u64,
+    ) -> Result<(), XaiError> {
+        if self.ack_sent || self.pending_ack.is_some() {
+            return Ok(());
+        }
+        let event = ProviderEvent::RequestAcknowledged {
+            response_id,
+            acknowledged_at_unix_ms,
+        };
+        if self.defer_acknowledgement {
+            self.pending_ack = Some(event);
+            Ok(())
+        } else {
+            self.ack_sent = true;
+            send_event(self.event_tx, event).await
+        }
+    }
+
+    pub(super) async fn emit_delta(&mut self, event: ProviderEvent) -> Result<(), XaiError> {
+        if let Some(ack) = self.pending_ack.take() {
+            self.ack_sent = true;
+            send_event(self.event_tx, ack).await?;
+        }
+        self.emitted_any_delta = true;
+        send_event(self.event_tx, event).await
+    }
+}
+
 /// Parser of the frames of one reply. Each frame sends its events at once.
 pub(crate) struct XaiFrameParser<'a> {
     ctx: &'a ParseContext,
     id_alloc: &'a LogicalCallIdAllocator,
-    event_tx: &'a mpsc::Sender<ProviderEvent>,
+    sink: AttemptEventSink<'a>,
     thinking_cb: Option<&'a ThinkingCallback>,
     replay_store: Option<&'a dyn ReplayPayloadStore>,
     acc: XaiStreamAccumulator,
@@ -211,12 +285,36 @@ impl<'a> XaiFrameParser<'a> {
         Self {
             ctx,
             id_alloc,
-            event_tx,
+            sink: AttemptEventSink::new_immediate(event_tx),
             thinking_cb,
             replay_store,
             acc: XaiStreamAccumulator::default(),
             is_done: false,
         }
+    }
+
+    /// Construct a retry-aware frame parser that defers `RequestAcknowledged` until the first
+    /// observable delta or terminal commit so discarded pre-delta retries emit zero duplicates.
+    pub(crate) fn new_retry_aware(
+        ctx: &'a ParseContext,
+        id_alloc: &'a LogicalCallIdAllocator,
+        event_tx: &'a mpsc::Sender<ProviderEvent>,
+        thinking_cb: Option<&'a ThinkingCallback>,
+    ) -> Self {
+        Self {
+            ctx,
+            id_alloc,
+            sink: AttemptEventSink::new_retry_aware(event_tx),
+            thinking_cb,
+            replay_store: None,
+            acc: XaiStreamAccumulator::default(),
+            is_done: false,
+        }
+    }
+
+    /// Returns `true` once any observable assistant delta has been emitted downstream (`R9`, `R13`).
+    pub(crate) const fn emitted_any_delta(&self) -> bool {
+        self.sink.emitted_any_delta()
     }
 
     /// Read the next frame. Returns `true` when the reply is complete.
@@ -226,15 +324,16 @@ impl<'a> XaiFrameParser<'a> {
             &mut self.acc,
             self.ctx,
             self.id_alloc,
-            self.event_tx,
+            &mut self.sink,
             self.thinking_cb,
         )
         .await?;
         Ok(self.is_done)
     }
 
-    /// End the reply and return the turn.
-    pub(crate) async fn finish(self) -> Result<XaiTurnOutcome, XaiError> {
+    /// Finalize the reply into a [`StagedTurnOutcome`] without yet publishing terminal events
+    /// or persisting replay attachments.
+    pub(crate) fn finish_staged(mut self) -> Result<StagedTurnOutcome, XaiError> {
         if !self.acc.seen_any_frame {
             return Err(XaiError::MalformedResponse(
                 "xAI SSE stream contained zero data frames".to_owned(),
@@ -245,7 +344,15 @@ impl<'a> XaiFrameParser<'a> {
                 "xAI SSE stream ended before the reply was complete".to_owned(),
             ));
         }
-        finalize_xai_turn(self.acc, self.ctx, self.event_tx, self.replay_store).await
+        finalize_xai_turn_staged(self.acc, self.ctx, self.sink.take_pending_ack())
+    }
+
+    /// End the reply, commit terminal events + replay attachments, and return the turn.
+    pub(crate) async fn finish(self) -> Result<XaiTurnOutcome, XaiError> {
+        let event_tx = self.sink.sender();
+        let replay_store = self.replay_store;
+        let staged = self.finish_staged()?;
+        staged.commit(event_tx, replay_store).await
     }
 }
 
@@ -268,18 +375,33 @@ pub async fn parse_xai_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<XaiTurnOutcome, XaiError> {
-    parse_xai_body_with_store(json_bytes, ctx, id_alloc, event_tx, thinking_cb, None).await
+    let mut sink = AttemptEventSink::new_immediate(event_tx);
+    let staged =
+        parse_xai_body_with_sink(json_bytes, ctx, id_alloc, &mut sink, thinking_cb).await?;
+    staged.commit(event_tx, None).await
 }
 
-/// Like [`parse_xai_body`], and keep the replay payload in `replay_store`.
-pub(crate) async fn parse_xai_body_with_store(
+/// Parse a non-streaming xAI JSON response with retry-aware staged finalization, returning
+/// `(result, emitted_any_delta)` so the retry executor enforces `R9`/`R13`.
+pub(crate) async fn parse_xai_body_staged(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<XaiTurnOutcome, XaiError> {
+) -> (Result<StagedTurnOutcome, XaiError>, bool) {
+    let mut sink = AttemptEventSink::new_retry_aware(event_tx);
+    let result = parse_xai_body_with_sink(json_bytes, ctx, id_alloc, &mut sink, thinking_cb).await;
+    (result, sink.emitted_any_delta())
+}
+
+async fn parse_xai_body_with_sink(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    sink: &mut AttemptEventSink<'_>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<StagedTurnOutcome, XaiError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         XaiError::MalformedResponse(format!("invalid xAI JSON response body: {error}"))
     })?;
@@ -302,15 +424,14 @@ pub(crate) async fn parse_xai_body_with_store(
 
     match ctx.dialect {
         XaiApiDialect::ChatCompletions => {
-            ingest_chat_chunk(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+            ingest_chat_chunk(&payload, &mut acc, ctx, id_alloc, sink, thinking_cb).await?;
         }
         XaiApiDialect::Responses => {
-            ingest_responses_object(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
-                .await?;
+            ingest_responses_object(&payload, &mut acc, ctx, id_alloc, sink, thinking_cb).await?;
         }
     }
 
-    finalize_xai_turn(acc, ctx, event_tx, replay_store).await
+    finalize_xai_turn_staged(acc, ctx, sink.take_pending_ack())
 }
 
 /// Handle one SSE frame of the dialect in `ctx`. Returns `true` when it ends the stream.
@@ -319,15 +440,15 @@ async fn process_sse_frame(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut AttemptEventSink<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, XaiError> {
     match ctx.dialect {
         XaiApiDialect::ChatCompletions => {
-            process_chat_sse_frame(frame, acc, ctx, id_alloc, event_tx, thinking_cb).await
+            process_chat_sse_frame(frame, acc, ctx, id_alloc, sink, thinking_cb).await
         }
         XaiApiDialect::Responses => {
-            process_responses_sse_frame(frame, acc, ctx, id_alloc, event_tx, thinking_cb).await
+            process_responses_sse_frame(frame, acc, ctx, id_alloc, sink, thinking_cb).await
         }
     }
 }
@@ -341,7 +462,7 @@ pub(super) fn wire_index(value: u64) -> Result<usize, XaiError> {
 pub(super) async fn emit_thinking_delta(
     acc: &mut XaiStreamAccumulator,
     delta: &str,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut AttemptEventSink<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), XaiError> {
     if delta.is_empty() {
@@ -351,30 +472,21 @@ pub(super) async fn emit_thinking_delta(
     if let Some(cb) = thinking_cb {
         cb(delta);
     }
-    send_event(
-        event_tx,
-        ProviderEvent::ReasoningDelta {
-            delta: delta.to_owned(),
-        },
-    )
+    sink.emit_delta(ProviderEvent::ReasoningDelta {
+        delta: delta.to_owned(),
+    })
     .await
 }
 
 pub(super) async fn ensure_acknowledged(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut AttemptEventSink<'_>,
 ) -> Result<(), XaiError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        send_event(
-            event_tx,
-            ProviderEvent::RequestAcknowledged {
-                response_id: acc.response_id.clone(),
-                acknowledged_at_unix_ms: ctx.now_unix_ms,
-            },
-        )
-        .await?;
+        sink.note_acknowledged(acc.response_id.clone(), ctx.now_unix_ms)
+            .await?;
     }
     Ok(())
 }

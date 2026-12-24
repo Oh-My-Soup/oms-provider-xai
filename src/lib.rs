@@ -23,6 +23,15 @@
 //!   back once to the full history when the server lost the previous response.
 //! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls,
 //!   replay attachments or continuation.
+//! - **Pre-Delta Transient & Empty-Completion Retries (`R9`, `R13`)**: Retries transient HTTP
+//!   statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) honoring `Retry-After` headers
+//!   and benign empty completions strictly before any assistant delta is emitted downstream.
+//! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves and base64-encodes allowlisted
+//!   raster images fail-closed into `image_url` (Chat Completions) / `input_image` (Responses)
+//!   wire blocks.
+//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//!   mapping supported `SamplingParams` and `ServiceTier` onto wire requests while keeping
+//!   `stream_turn` 100% backwards-compatible.
 //! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
 
 #![forbid(unsafe_code)]
@@ -35,18 +44,20 @@ pub mod parse;
 pub mod provider;
 
 pub use config::{
-    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
+    AtomicEpochProvider, CancelSignal, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
     DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
     LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
-    PROVIDER_VERSION, StaticEpochProvider, SystemClock, XAI_CHAT_COMPLETIONS_API_FAMILY,
-    XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
-    XAI_RESPONSES_API_FAMILY, XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiAuthMode, XaiConfig,
-    XaiReasoningEffort, XaiRegion, resolve_xai_base_url, resolve_xai_endpoint,
+    PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,
+    XAI_CHAT_COMPLETIONS_API_FAMILY, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL,
+    XAI_EU_WEST_1_BASE_URL, XAI_RESPONSES_API_FAMILY, XAI_US_EAST_1_BASE_URL, XaiApiDialect,
+    XaiAuthMode, XaiConfig, XaiReasoningEffort, XaiRegion, resolve_xai_base_url,
+    resolve_xai_endpoint,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedXaiRequest, FallbackReason,
-    InMemoryContributionResolver, RequestReplayStrategy, build_xai_headers,
-    compute_projection_digest, effective_model, encode_chat_tool_descriptor,
+    ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedXaiRequest, FallbackReason,
+    ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryContributionResolver, InMemoryImagePayloadResolver, RequestReplayStrategy,
+    build_xai_headers, compute_projection_digest, effective_model, encode_chat_tool_descriptor,
     encode_responses_tool_descriptor, encode_tool_outcome, encode_xai_request,
     encode_xai_request_with_options, validate_authorization_domain,
 };
