@@ -28,7 +28,8 @@ use oms_provider_xai::{
     RequestReplayStrategy, XAI_CONVERSATION_HEADER, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
     XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiAuthMode, XaiConfig, XaiError, XaiProvider,
     XaiReasoningEffort, XaiRegion, XaiTurnOutcome, encode_xai_request, is_sse_response,
-    parse_xai_body, parse_xai_sse_chunks, resolve_xai_base_url, resolve_xai_endpoint,
+    parse_xai_body, parse_xai_sse_chunks, parse_xai_stream, resolve_xai_base_url,
+    resolve_xai_endpoint,
 };
 use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
@@ -1925,4 +1926,337 @@ fn sse_detection_accepts_invalid_utf8() {
     assert!(is_sse_response(&no_headers, b"data: {}\n\n\xff"));
     assert!(is_sse_response(&no_headers, b"\r\n: ping\n\n\xff"));
     assert!(!is_sse_response(&no_headers, b" {\"id\":\"\xff\"}"));
+}
+
+// ============================================================================
+// Aborted (`error` / `cancelled` / `failed`) turns suppress tool calls and
+// continuations in both dialects
+// ============================================================================
+
+async fn parse_raw_sse(
+    dialect: XaiApiDialect,
+    sse: &str,
+) -> (Result<XaiTurnOutcome, XaiError>, Vec<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel(64);
+    let result = parse_xai_stream(
+        sse.as_bytes(),
+        &parse_ctx(dialect),
+        &LogicalCallIdAllocator::default(),
+        &tx,
+        None,
+    )
+    .await;
+    drop(tx);
+    (result, drain_events(rx).await)
+}
+
+fn assert_aborted_turn(
+    outcome: &XaiTurnOutcome,
+    events: &[ProviderEvent],
+    expected_reason: ProviderFinishReason,
+    expected_content: &[ContentBlock],
+) {
+    assert_eq!(outcome.turn.finish_reason, expected_reason);
+    assert!(
+        outcome.turn.tool_calls.is_empty(),
+        "aborted turn must not propose tool calls: {:?}",
+        outcome.turn.tool_calls
+    );
+    assert_eq!(outcome.turn.assistant_content, expected_content);
+    assert!(
+        outcome.turn.replay_attachments.is_empty(),
+        "aborted turn must not emit replay attachments: {:?}",
+        outcome.turn.replay_attachments
+    );
+    assert!(
+        outcome.turn.continuation.is_none(),
+        "aborted turn must not mint a continuation: {:?}",
+        outcome.turn.continuation
+    );
+    assert!(outcome.replay_payload.is_none());
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_)
+            | ProviderEvent::ReplayAttachmentProduced(_)
+            | ProviderEvent::ContinuationUpdated(_)
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Completed(_))),
+        "aborted turn must emit Completed"
+    );
+}
+
+#[tokio::test]
+async fn aborted_chat_turn_suppresses_tool_calls_and_preserves_finish_reason() {
+    let text_block = ContentBlock::Text {
+        text: "Partial".to_owned(),
+    };
+    let reasoning_block = ContentBlock::Reasoning {
+        text: "Thinking".to_owned(),
+        signature: None,
+    };
+
+    // Control: a normal `tool_calls` turn still proposes the tool call.
+    let (control, control_events) = parse_frames(
+        XaiApiDialect::ChatCompletions,
+        &[
+            tool_chunk(&json!({
+                "index": 0,
+                "id": "call_1",
+                "function": {"name": "run_shell", "arguments": ""}
+            })),
+            json!({
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+            }),
+        ],
+    )
+    .await;
+    let control = control.expect("normal tool_calls turn succeeds");
+    assert_eq!(control.turn.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.turn.tool_calls.len(), 1);
+    assert!(
+        control_events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    );
+
+    // Streaming Chat Completions ending in `error`, `cancelled`, or an unknown abort reason
+    // must never propose empty, truncated, complete, or partial-batch tool calls.
+    for (raw_reason, expected_reason) in [
+        ("error", ProviderFinishReason::Error),
+        (" error ", ProviderFinishReason::Error),
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("aborted", ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"cmd\":", "{\"cmd\":\"ls\"}"] {
+            let sse_without_done = format!(
+                concat!(
+                    "data: {{\"id\":\"c1\",\"choices\":[{{\"delta\":{{\"reasoning_content\":\"Thinking\",\"content\":\"Partial\",\"tool_calls\":[",
+                    "{{\"index\":0,\"id\":\"call_1\",\"function\":{{\"name\":\"run_shell\",\"arguments\":{}}}}},",
+                    "{{\"index\":1,\"id\":\"call_2\",\"function\":{{\"name\":\"run_shell\",\"arguments\":\"{{\\\"ok\\\":true}}\"}}}}",
+                    "]}}}}]}}\n\n",
+                    "data: {{\"id\":\"c1\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":5}}}}\n\n"
+                ),
+                serde_json::to_string(arguments).unwrap(),
+                serde_json::to_string(raw_reason).unwrap(),
+            );
+            let sse_with_done = format!("{sse_without_done}data: [DONE]\n\n");
+
+            for sse in [&sse_without_done, &sse_with_done] {
+                let (result, events) = parse_raw_sse(XaiApiDialect::ChatCompletions, sse).await;
+                let outcome =
+                    result.expect("aborted chat turn completes with aborted finish_reason");
+                assert_aborted_turn(
+                    &outcome,
+                    &events,
+                    expected_reason,
+                    &[reasoning_block.clone(), text_block.clone()],
+                );
+                assert_eq!(outcome.turn.usage.input_tokens, 12);
+                assert_eq!(outcome.turn.usage.output_tokens, 5);
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, ProviderEvent::UsageUpdate(_)))
+                );
+            }
+        }
+    }
+
+    // Non-streaming Chat Completions JSON body with `error` or `cancelled` suppresses tool calls.
+    for (raw_reason, expected_reason) in [
+        ("error", ProviderFinishReason::Error),
+        ("cancelled", ProviderFinishReason::Cancelled),
+    ] {
+        let body = json!({
+            "id": "chatcmpl-json-abort",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "content": "Partial",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "run_shell", "arguments": ""}
+                    }]
+                },
+                "finish_reason": raw_reason
+            }]
+        });
+        let (result, events) = parse_json(XaiApiDialect::ChatCompletions, &body).await;
+        let outcome = result.expect("aborted JSON chat turn completes");
+        assert_aborted_turn(
+            &outcome,
+            &events,
+            expected_reason,
+            std::slice::from_ref(&text_block),
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_failed_responses_turn_suppresses_tool_calls_and_continuation() {
+    let text_block = ContentBlock::Text {
+        text: "Partial".to_owned(),
+    };
+    let message_item = json!({
+        "id": "msg_1",
+        "type": "message",
+        "content": [{"type": "output_text", "text": "Partial"}]
+    });
+
+    // Control: a completed Responses JSON body proposes the tool call and mints a continuation.
+    let (control, control_events) = parse_json(
+        XaiApiDialect::Responses,
+        &json!({
+            "id": "resp_ok",
+            "status": "completed",
+            "output": [{
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "run_shell",
+                "arguments": ""
+            }]
+        }),
+    )
+    .await;
+    let control = control.expect("completed responses turn succeeds");
+    assert_eq!(control.turn.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(control.turn.tool_calls.len(), 1);
+    assert!(control.turn.continuation.is_some());
+    assert!(
+        control_events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ContinuationUpdated(_)))
+    );
+
+    // Non-streaming Responses JSON bodies with `cancelled`, `failed` (`error: null`), or
+    // non-terminal statuses must suppress tool calls and never mint a continuation.
+    for (status, include_null_error, expected_reason) in [
+        ("cancelled", false, ProviderFinishReason::Cancelled),
+        ("failed", true, ProviderFinishReason::Error),
+        ("failed", false, ProviderFinishReason::Error),
+        ("in_progress", false, ProviderFinishReason::Error),
+        ("queued", false, ProviderFinishReason::Error),
+    ] {
+        for arguments in ["", "{\"cmd\":", "{\"cmd\":\"ls\"}"] {
+            let mut body = json!({
+                "id": "resp_1",
+                "status": status,
+                "output": [
+                    message_item,
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "run_shell",
+                        "arguments": arguments
+                    }
+                ]
+            });
+            if include_null_error {
+                body["error"] = Value::Null;
+            }
+            let (result, events) = parse_json(XaiApiDialect::Responses, &body).await;
+            let outcome = result.expect("aborted Responses JSON body completes");
+            assert_aborted_turn(
+                &outcome,
+                &events,
+                expected_reason,
+                std::slice::from_ref(&text_block),
+            );
+        }
+    }
+
+    // `status: "incomplete"` with non-token-limit reasons also suppresses tool calls & continuation.
+    for (reason, expected_reason) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("upstream_error", ProviderFinishReason::Error),
+    ] {
+        let body = json!({
+            "id": "resp_inc",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [
+                message_item,
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "run_shell",
+                    "arguments": "{\"cmd\":\"ls\"}"
+                }
+            ]
+        });
+        let (result, events) = parse_json(XaiApiDialect::Responses, &body).await;
+        let outcome = result.expect("aborted incomplete Responses JSON completes");
+        assert_aborted_turn(
+            &outcome,
+            &events,
+            expected_reason,
+            std::slice::from_ref(&text_block),
+        );
+    }
+
+    // Streaming `event: response.cancelled` is a terminal event (even without `[DONE]` or JSON `type`),
+    // preserves partial text, suppresses tool calls, and mints no continuation.
+    for arguments in ["", "{\"cmd\":", "{\"cmd\":\"ls\"}"] {
+        let prefix = format!(
+            concat!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\"}}}}\n\n",
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}}\n\n",
+                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"run_shell\",\"arguments\":{}}}}}\n\n",
+            ),
+            serde_json::to_string(arguments).unwrap(),
+        );
+        let cancelled_typed = concat!(
+            "event: response.cancelled\n",
+            "data: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"resp_1\",\"status\":\"cancelled\",\"usage\":{\"input_tokens\":15,\"output_tokens\":4}}}\n\n",
+        );
+        let cancelled_event_only = concat!(
+            "event: response.cancelled\n",
+            "data: {\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":15,\"output_tokens\":4}}}\n\n",
+        );
+        let cancelled_top_level = concat!(
+            "event: response.cancelled\n",
+            "data: {\"id\":\"resp_1\",\"usage\":{\"input_tokens\":15,\"output_tokens\":4}}\n\n",
+        );
+
+        for body in [
+            format!("{prefix}{cancelled_typed}"),
+            format!("{prefix}{cancelled_typed}data: [DONE]\n\n"),
+            format!("{prefix}{cancelled_event_only}"),
+            format!("{prefix}{cancelled_top_level}"),
+        ] {
+            let (result, events) = parse_raw_sse(XaiApiDialect::Responses, &body).await;
+            let outcome = result.expect("response.cancelled stream completes cleanly");
+            assert_aborted_turn(
+                &outcome,
+                &events,
+                ProviderFinishReason::Cancelled,
+                std::slice::from_ref(&text_block),
+            );
+            assert_eq!(outcome.turn.usage.input_tokens, 15);
+            assert_eq!(outcome.turn.usage.output_tokens, 4);
+        }
+    }
+
+    // Streaming `response.completed` carrying `status: "failed"` (with null error) also aborts cleanly.
+    let failed_sse = concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"run_shell\",\"arguments\":\"\"}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":null}}\n\n",
+    );
+    let (result, events) = parse_raw_sse(XaiApiDialect::Responses, failed_sse).await;
+    let outcome = result.expect("failed responses stream completes with Error");
+    assert_aborted_turn(
+        &outcome,
+        &events,
+        ProviderFinishReason::Error,
+        std::slice::from_ref(&text_block),
+    );
 }

@@ -87,7 +87,8 @@ pub(super) async fn ingest_chat_chunk(
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
