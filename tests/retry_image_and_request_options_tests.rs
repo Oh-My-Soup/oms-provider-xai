@@ -1,14 +1,19 @@
 //! Regression tests for `oms-provider-xai`:
 //! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
-//!   with `Retry-After` / `retry-after-ms` and `R9`/`R13` post-delta non-retry guarantees
-//! - Non-retry of `TimedOut` and `ConnectionLost` (RFC-0001 §2.2 unknown-outcome safety)
-//! - Immediate `RequestAcknowledged` delivery on `response.created` / first chunk
-//! - Safe empty-completion retry via `evaluate_empty_completion_retry` without duplicate events
-//!   or orphan replay store writes
-//! - Native multimodal `ImageRef` wire encoding (`image_url` / `input_image`), placeholder
-//!   fallback when no resolver is configured, and fail-closed MIME/size/empty/digest validation
-//! - `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`, `stop` validation)
-//!   via `Provider::stream_turn_with_options` against live mock HTTP/1.1 servers.
+//!   with `Retry-After` / `retry-after-ms`, pre-response `ConnectionLost` retry, and `R9`/`R13`
+//!   post-delta / post-response / `TimedOut` non-retry guarantees
+//! - Structured `SdkError::ProviderRejected` mapping for HTTP (`429`/`503`/`400` overflow) and
+//!   in-stream (`response.failed`, SSE `error`) rejections
+//! - Shared `EventGate` + `TurnAckTracker` immediate `RequestAcknowledged` delivery and
+//!   deduplication across retries
+//! - Safe empty-completion retry via `is_benign_empty_completion` accumulating discarded token
+//!   usage without duplicate events or orphan replay store writes
+//! - Native multimodal `ImageRef` wire encoding (`image_url` / `input_image`), graceful
+//!   placeholder degradation for missing/unsupported-MIME/empty/oversized images, and fail-closed
+//!   digest-mismatch / non-content-addressed validation
+//! - `ModelRequestOptions` (`SamplingParams` incl. `top_k` on Responses, `ServiceTier`,
+//!   `CacheRetention`, and `XaiError::UnsupportedSampling`) via
+//!   `Provider::stream_turn_with_options` against live mock HTTP/1.1 servers.
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +34,7 @@ use oms_contracts::{
     ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan, RedirectPolicy, RunId,
     SamplingParams, SecretHandleId, ServiceTier, SessionId, TurnId,
 };
-use oms_provider_support::{InMemoryReplayPayloadStore, MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_provider_support::{InMemoryReplayPayloadStore, encode_base64};
 use oms_provider_xai::{
     EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
     InMemoryImagePayloadResolver, ModelProvider, RetryPolicy, XAI_CONVERSATION_HEADER,
@@ -859,6 +864,14 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
         "discarded empty attempt must not persist an orphan replay blob"
     );
     assert!(replay_store.contains(&outcome.turn.replay_attachments[0].payload_ref));
+    // Discarded empty attempt (10 prompt, 0 completion) + winning attempt (10 prompt, 4 completion).
+    assert_eq!(outcome.turn.usage.input_tokens, 20);
+    assert_eq!(outcome.turn.usage.output_tokens, 4);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::UsageUpdate(usage)
+            if usage.input_tokens == 20 && usage.output_tokens == 4
+    )));
 
     // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
     let ack_ids: Vec<Option<String>> = events
@@ -919,6 +932,9 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
         exhausted_turn.response_id.as_deref(),
         Some("chatcmpl-exhaust-b")
     );
+    // Discarded attempt 1 (8 prompt) + final exhausted attempt 2 (8 prompt), zero double-counting.
+    assert_eq!(exhausted_turn.usage.input_tokens, 16);
+    assert_eq!(exhausted_turn.usage.output_tokens, 0);
     assert_eq!(
         exhausted_events
             .iter()
@@ -1335,8 +1351,23 @@ impl ImagePayloadResolver for OversizedReportingResolver {
 }
 
 #[tokio::test]
-async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_digest_mismatch_fail_closed()
+async fn multimodal_image_ref_degrades_unsendable_images_to_placeholders_and_fails_closed_on_digest_mismatch()
  {
+    let assert_placeholder = |dialect: XaiApiDialect, body: &Value, expected: &str| match dialect {
+        XaiApiDialect::ChatCompletions => {
+            assert_eq!(body["messages"][0]["content"], json!(expected));
+        }
+        XaiApiDialect::Responses => {
+            assert_eq!(
+                body["input"][0]["content"][0],
+                json!({
+                    "type": "input_text",
+                    "text": expected,
+                })
+            );
+        }
+    };
+
     for dialect in [XaiApiDialect::ChatCompletions, XaiApiDialect::Responses] {
         let config = XaiConfig::new(
             XaiRegion::Default,
@@ -1346,15 +1377,17 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
         )
         .with_dialect(dialect);
 
-        // 1. Disallowed MIME types (including `image/gif`, which xAI does not support) fail closed
-        //    when an image resolver is configured.
+        // 1. Disallowed MIME types (including `image/gif`, imported `application/octet-stream`,
+        //    and non-raster types) degrade cleanly to `[image_ref: ...]` placeholder text so
+        //    historical session messages never wedge future turns.
         let stub_resolver = InMemoryImagePayloadResolver::new();
-        for bad_mime in [
-            "image/gif",
-            "image/svg+xml",
-            "image/bmp",
-            "application/pdf",
-            "image/png\r\nX-Injected: 1",
+        for (bad_mime, expected_label) in [
+            ("image/gif", "image/gif"),
+            ("image/svg+xml", "image/svg+xml"),
+            ("application/octet-stream", "application/octet-stream"),
+            ("image/bmp", "image/bmp"),
+            ("application/pdf", "application/pdf"),
+            ("image/png\r\nX-Injected: 1", "image/png  X-Injected: 1"),
         ] {
             let plan = make_plan(
                 1,
@@ -1367,121 +1400,119 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
                     }],
                 )],
             );
-            let err = encode_xai_request_with_options(
+            let encoded = encode_xai_request_with_options(
                 &config,
                 &plan,
                 &EncodeOptions::new(1).with_image_resolver(&stub_resolver),
             )
-            .expect_err("disallowed MIME must fail closed");
-            assert!(
-                matches!(
-                    err,
-                    XaiError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-                ),
-                "dialect={dialect} bad_mime={bad_mime:?} err={err:?}"
+            .expect("unsupported MIME must degrade to placeholder text");
+            assert_placeholder(
+                dialect,
+                &encoded.body,
+                &format!("[image_ref: {expected_label} blob:bad-mime]"),
             );
-            assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
         }
 
-        // 2. Without an image resolver, `ImageRef` preserves placeholder text so sessions with
-        //    historical images keep working across merge boundaries (GV-61).
+        // 2. Both without a resolver AND with a resolver that lacks the blob, `ImageRef`
+        //    degrades cleanly to placeholder text.
+        let missing_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"missing-blob"));
         let valid_plan = make_plan(
             2,
             None,
             vec![user_message(
                 1,
                 vec![ContentBlock::ImageRef {
-                    blob_ref: BlobRef::new("blob:missing").expect("ref"),
+                    blob_ref: missing_ref.clone(),
                     media_type: "image/png".to_owned(),
                 }],
             )],
         );
-        let fallback_req =
+        let expected_missing = format!("[image_ref: image/png {missing_ref}]");
+        let no_resolver_req =
             encode_xai_request_with_options(&config, &valid_plan, &EncodeOptions::new(1))
                 .expect("missing resolver preserves placeholder text");
-        match dialect {
-            XaiApiDialect::ChatCompletions => {
-                assert_eq!(
-                    fallback_req.body["messages"][0]["content"],
-                    json!("[image_ref: image/png blob:missing]")
-                );
-            }
-            XaiApiDialect::Responses => {
-                assert_eq!(
-                    fallback_req.body["input"][0]["content"][0],
-                    json!({
-                        "type": "input_text",
-                        "text": "[image_ref: image/png blob:missing]",
-                    })
-                );
-            }
-        }
+        assert_placeholder(dialect, &no_resolver_req.body, &expected_missing);
 
-        // When a resolver IS configured and lacks the blob, it still fails closed with MissingPayload.
-        let missing_err = encode_xai_request_with_options(
+        let missing_blob_req = encode_xai_request_with_options(
             &config,
             &valid_plan,
             &EncodeOptions::new(1).with_image_resolver(&stub_resolver),
         )
-        .expect_err("missing blob in attached resolver must fail closed");
-        assert!(matches!(
-            missing_err,
-            XaiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
-        ));
-        assert!(matches!(SdkError::from(missing_err), SdkError::NotFound(_)));
+        .expect("missing blob in attached resolver degrades to placeholder text");
+        assert_placeholder(dialect, &missing_blob_req.body, &expected_missing);
 
-        // 3. Oversized payload rejected fail-closed before issuing any HTTP request.
-        let broker = Arc::new(CountingRejectingBroker {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = XaiProvider::new(config.clone(), Arc::clone(&broker) as _)
-            .expect("provider")
-            .with_image_resolver(Arc::new(OversizedReportingResolver));
-        let (tx, _rx) = mpsc::channel(4);
-        let oversized_err = provider
-            .stream_turn_typed(valid_plan.clone(), tx)
-            .await
-            .expect_err("oversized image must fail closed");
-        assert!(matches!(
-            oversized_err,
-            XaiError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-                byte_len,
-                max_bytes: MAX_INLINE_IMAGE_BYTES,
-            }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
-        ));
-        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
+        // 3. Oversized payload (> MAX_INLINE_IMAGE_BYTES) degrades to placeholder text.
+        let oversized_req = encode_xai_request_with_options(
+            &config,
+            &valid_plan,
+            &EncodeOptions::new(1).with_image_resolver(&OversizedReportingResolver),
+        )
+        .expect("oversized image degrades to placeholder text");
+        assert_placeholder(dialect, &oversized_req.body, &expected_missing);
 
-        // 4. Empty payload rejected fail-closed.
+        // 4. Empty payload degrades to placeholder text.
+        let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
         let mut empty_resolver = InMemoryImagePayloadResolver::new();
-        empty_resolver.insert(BlobRef::new("blob:empty").expect("ref"), Vec::new());
+        empty_resolver.insert(empty_ref.clone(), Vec::new());
         let empty_plan = make_plan(
             3,
             None,
             vec![user_message(
                 1,
                 vec![ContentBlock::ImageRef {
-                    blob_ref: BlobRef::new("blob:empty").expect("ref"),
+                    blob_ref: empty_ref.clone(),
                     media_type: "image/jpeg".to_owned(),
                 }],
             )],
         );
-        let empty_err = encode_xai_request_with_options(
+        let empty_encoded = encode_xai_request_with_options(
             &config,
             &empty_plan,
             &EncodeOptions::new(1).with_image_resolver(&empty_resolver),
         )
-        .expect_err("empty image payload must fail closed");
+        .expect("empty image payload degrades to placeholder text");
+        assert_placeholder(
+            dialect,
+            &empty_encoded.body,
+            &format!("[image_ref: image/jpeg {empty_ref}]"),
+        );
+
+        // 5. Non-content-addressed BlobRef for a supported raster type remains fail-closed.
+        let opaque_ref = BlobRef::new("blob:not-sha256").expect("ref");
+        let mut opaque_resolver = InMemoryImagePayloadResolver::new();
+        opaque_resolver.insert(opaque_ref.clone(), b"raw-png-bytes".to_vec());
+        let opaque_plan = make_plan(
+            4,
+            None,
+            vec![user_message(
+                1,
+                vec![ContentBlock::ImageRef {
+                    blob_ref: opaque_ref,
+                    media_type: "image/png".to_owned(),
+                }],
+            )],
+        );
+        let opaque_err = encode_xai_request_with_options(
+            &config,
+            &opaque_plan,
+            &EncodeOptions::new(1).with_image_resolver(&opaque_resolver),
+        )
+        .expect_err("non-content-addressed BlobRef must fail closed");
         assert!(matches!(
-            empty_err,
-            XaiError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
+            opaque_err,
+            XaiError::ImageEncode(ImageEncodeError::NotContentAddressed { .. })
+        ));
+        assert!(matches!(
+            SdkError::from(opaque_err),
+            SdkError::InvalidArgument(_)
         ));
 
-        // 5. SHA-256 digest mismatch rejected fail-closed.
+        // 6. SHA-256 digest mismatch remains fail-closed before issuing any HTTP request.
         let wrong_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"expected-bytes"));
         let mut tampered_resolver = InMemoryImagePayloadResolver::new();
         tampered_resolver.insert(wrong_ref.clone(), b"tampered-bytes".to_vec());
         let tampered_plan = make_plan(
-            4,
+            5,
             None,
             vec![user_message(
                 1,
@@ -1491,16 +1522,26 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
                 }],
             )],
         );
-        let digest_err = encode_xai_request_with_options(
-            &config,
-            &tampered_plan,
-            &EncodeOptions::new(1).with_image_resolver(&tampered_resolver),
-        )
-        .expect_err("digest mismatch must fail closed");
+        let broker = Arc::new(CountingRejectingBroker {
+            calls: AtomicUsize::new(0),
+        });
+        let provider = XaiProvider::new(config.clone(), Arc::clone(&broker) as _)
+            .expect("provider")
+            .with_image_resolver(Arc::new(tampered_resolver));
+        let (tx, _rx) = mpsc::channel(4);
+        let digest_err = provider
+            .stream_turn_typed(tampered_plan, tx)
+            .await
+            .expect_err("digest mismatch must fail closed");
         assert!(matches!(
             digest_err,
             XaiError::ImageEncode(ImageEncodeError::DigestMismatch(_))
         ));
+        assert!(matches!(
+            SdkError::from(digest_err),
+            SdkError::InvalidArgument(_)
+        ));
+        assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -1572,8 +1613,6 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
         .expect("temperature")
         .with_top_p(0.85)
         .expect("top_p")
-        .with_top_k(40)
-        .expect("top_k")
         .with_max_output_tokens(512)
         .expect("max_output_tokens")
         .with_stop_sequences(vec!["STOP".to_owned(), "END".to_owned()])
@@ -1711,15 +1750,15 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
     let chat_slow_body: Value = serde_json::from_slice(&reqs[3].body).expect("req 4 JSON");
     assert!(chat_slow_body.get("service_tier").is_none());
 
-    // Inspect request 5: Responses dialect with options.
+    // Inspect request 5: Responses dialect with options (`top_k` forwarded on Responses).
     let resp_opt_body: Value = serde_json::from_slice(&reqs[4].body).expect("req 5 JSON");
     assert_eq!(reqs[4].request_line, "POST /v1/responses HTTP/1.1");
     assert_eq!(resp_opt_body["temperature"], json!(0.35));
     assert_eq!(resp_opt_body["top_p"], json!(0.85));
+    assert_eq!(resp_opt_body["top_k"], json!(40));
     assert_eq!(resp_opt_body["max_output_tokens"], json!(512));
     assert_eq!(resp_opt_body["service_tier"], json!("priority"));
     assert!(resp_opt_body.get("stop").is_none());
-    assert!(resp_opt_body.get("top_k").is_none());
     assert!(resp_opt_body.get("max_tokens").is_none());
     assert_eq!(
         reqs[4]
@@ -1731,13 +1770,16 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
 }
 
 #[test]
-fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_limit() {
+fn unsupported_sampling_parameters_return_structured_error_across_dialects_and_models() {
     let one_stop = ModelRequestOptions::new()
         .with_sampling(
             SamplingParams::new()
                 .with_stop_sequences(vec!["STOP".to_owned()])
                 .expect("valid stop"),
         )
+        .expect("valid options");
+    let top_k_opt = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_top_k(40).expect("valid top_k"))
         .expect("valid options");
     let five_stops = ModelRequestOptions::new()
         .with_sampling(
@@ -1753,7 +1795,39 @@ fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_l
         )
         .expect("valid options");
 
-    // Reasoning models on Chat Completions reject `stop` as InvalidArgument.
+    // Chat Completions rejects `top_k` with structured UnsupportedSampling -> InvalidArgument.
+    let chat_cfg = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-3",
+        ProviderAccountAffinity::new("acct-topk-chat").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    );
+    let mut chat_plan = simple_user_plan(1, "top_k on chat", None);
+    chat_plan.model = "grok-3".to_owned();
+    let top_k_err = encode_xai_request_with_options(
+        &chat_cfg,
+        &chat_plan,
+        &EncodeOptions::new(1).with_model_options(&top_k_opt),
+    )
+    .expect_err("Chat Completions must reject top_k");
+    assert!(
+        matches!(
+            &top_k_err,
+            XaiError::UnsupportedSampling {
+                parameter: "top_k",
+                model,
+                dialect: XaiApiDialect::ChatCompletions,
+                ..
+            } if model == "grok-3"
+        ),
+        "err={top_k_err:?}"
+    );
+    assert!(matches!(
+        SdkError::from(top_k_err),
+        SdkError::InvalidArgument(_)
+    ));
+
+    // Reasoning models on Chat Completions reject `stop` as UnsupportedSampling -> InvalidArgument.
     for reasoning_model in ["grok-4", "grok-4-0709", "grok-3-mini", "grok-code-fast-1"] {
         let cfg = XaiConfig::new(
             XaiRegion::Default,
@@ -1770,13 +1844,21 @@ fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_l
         )
         .expect_err("reasoning model must reject stop sequences");
         assert!(
-            matches!(err, XaiError::InvalidConfig(_)),
+            matches!(
+                &err,
+                XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model,
+                    dialect: XaiApiDialect::ChatCompletions,
+                    ..
+                } if model == reasoning_model
+            ),
             "model={reasoning_model} err={err:?}"
         );
         assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
     }
 
-    // Non-reasoning models accept up to 4 stops, and reject 5 stops as InvalidArgument.
+    // Non-reasoning models accept up to 4 stops, and reject 5 stops as UnsupportedSampling.
     for non_reasoning_model in ["grok-3", "grok-2-1212", "grok-4-fast-non-reasoning"] {
         let cfg = XaiConfig::new(
             XaiRegion::Default,
@@ -1800,11 +1882,22 @@ fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_l
             &EncodeOptions::new(1).with_model_options(&five_stops),
         )
         .expect_err("more than 4 stops must be rejected");
-        assert!(matches!(err, XaiError::InvalidConfig(_)));
+        assert!(
+            matches!(
+                &err,
+                XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model,
+                    dialect: XaiApiDialect::ChatCompletions,
+                    ..
+                } if model == non_reasoning_model
+            ),
+            "model={non_reasoning_model} err={err:?}"
+        );
         assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
     }
 
-    // Responses dialect rejects `stop` regardless of model.
+    // Responses dialect rejects `stop` regardless of model and forwards `top_k`.
     let resp_cfg = XaiConfig::new(
         XaiRegion::Default,
         "grok-3",
@@ -1820,11 +1913,27 @@ fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_l
         &EncodeOptions::new(1).with_model_options(&one_stop),
     )
     .expect_err("Responses dialect must reject stop sequences");
-    assert!(matches!(resp_err, XaiError::InvalidConfig(_)));
+    assert!(matches!(
+        &resp_err,
+        XaiError::UnsupportedSampling {
+            parameter: "stop",
+            model,
+            dialect: XaiApiDialect::Responses,
+            ..
+        } if model == "grok-3"
+    ));
     assert!(matches!(
         SdkError::from(resp_err),
         SdkError::InvalidArgument(_)
     ));
+
+    let resp_top_k = encode_xai_request_with_options(
+        &resp_cfg,
+        &plan,
+        &EncodeOptions::new(1).with_model_options(&top_k_opt),
+    )
+    .expect("Responses dialect must accept top_k");
+    assert_eq!(resp_top_k.body["top_k"], json!(40));
 }
 
 // ============================================================================
@@ -1988,4 +2097,323 @@ async fn responses_continuation_fallback_recovers_after_transient_http_error() {
             .count(),
         1
     );
+}
+
+// ============================================================================
+// Structured `SdkError::ProviderRejected` & Pre-Response `ConnectionLost` Retry
+// ============================================================================
+
+struct ScriptedOutcomeBroker {
+    outcomes: Mutex<VecDeque<Result<HttpBrokerResponse, SdkError>>>,
+    calls: AtomicUsize,
+}
+
+impl ScriptedOutcomeBroker {
+    fn new(outcomes: Vec<Result<HttpBrokerResponse, SdkError>>) -> Self {
+        Self {
+            outcomes: Mutex::new(outcomes.into()),
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ScriptedOutcomeBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.outcomes
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .expect("scripted broker exhausted")
+    }
+}
+
+#[tokio::test]
+async fn provider_stream_turn_maps_http_and_stream_rejections_to_provider_rejected() {
+    let make_response = |status: u16, hdrs: &[(&str, &str)], body: &[u8]| {
+        let mut headers = BTreeMap::new();
+        for (key, value) in hdrs {
+            headers.insert((*key).to_owned(), (*value).to_owned());
+        }
+        Ok(HttpBrokerResponse {
+            status,
+            headers,
+            body: body.to_vec(),
+            final_url: "https://api.x.ai/v1/chat/completions".to_owned(),
+            redirect_count: 0,
+        })
+    };
+
+    // 1. Chat Completions HTTP rejections: 429 (+ Retry-After), 503, 400 context overflow,
+    //    400 non-overflow, and in-stream SSE `error` with `service_unavailable`.
+    let chat_sse_error =
+        b"data: {\"error\":{\"code\":\"service_unavailable\",\"message\":\"upstream overloaded\"}}\n\n";
+    let chat_broker = Arc::new(ScriptedOutcomeBroker::new(vec![
+        make_response(
+            429,
+            &[("Retry-After", "9")],
+            br#"{"error":{"code":"rate_limit_exceeded","message":"Too many tokens per min"}}"#,
+        ),
+        make_response(
+            503,
+            &[],
+            br#"{"error":{"code":"service_unavailable","message":"temporarily unavailable"}}"#,
+        ),
+        make_response(
+            400,
+            &[],
+            br#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 131072 tokens"}}"#,
+        ),
+        make_response(
+            400,
+            &[],
+            br#"{"error":{"code":"invalid_request_error","message":"malformed tool schema"}}"#,
+        ),
+        make_response(
+            200,
+            &[("content-type", "text/event-stream")],
+            chat_sse_error,
+        ),
+    ]));
+    let chat_cfg = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-4",
+        ProviderAccountAffinity::new("acct-rejected-chat").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+    .with_retry_policy(RetryPolicy::no_retry());
+    let chat_provider = XaiProvider::new(chat_cfg, chat_broker)
+        .expect("chat provider")
+        .with_clock(Arc::new(FixedClock::new(1_700_400_600_000)));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_429 = chat_provider
+        .stream_turn(simple_user_plan(1, "429", None), tx)
+        .await
+        .expect_err("429 must fail");
+    assert!(
+        matches!(
+            err_429,
+            SdkError::ProviderRejected {
+                status: 429,
+                retryable: true,
+                retry_after: Some(delay),
+                context_overflow: false,
+                ..
+            } if delay == Duration::from_secs(9)
+        ),
+        "unexpected 429 error: {err_429:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_503 = chat_provider
+        .stream_turn(simple_user_plan(2, "503", None), tx)
+        .await
+        .expect_err("503 must fail");
+    assert!(
+        matches!(
+            err_503,
+            SdkError::ProviderRejected {
+                status: 503,
+                retryable: true,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "unexpected 503 error: {err_503:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_overflow = chat_provider
+        .stream_turn(simple_user_plan(3, "overflow", None), tx)
+        .await
+        .expect_err("400 context overflow must fail");
+    assert!(
+        matches!(
+            err_overflow,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                retry_after: None,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "unexpected overflow error: {err_overflow:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_400 = chat_provider
+        .stream_turn(simple_user_plan(4, "bad request", None), tx)
+        .await
+        .expect_err("400 bad request must fail");
+    assert!(
+        matches!(
+            err_400,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "unexpected 400 error: {err_400:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_sse = chat_provider
+        .stream_turn(simple_user_plan(5, "sse error", None), tx)
+        .await
+        .expect_err("in-stream SSE error must fail");
+    assert!(
+        matches!(
+            err_sse,
+            SdkError::ProviderRejected {
+                status: 503,
+                retryable: true,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "unexpected chat SSE error: {err_sse:?}"
+    );
+
+    // 2. Responses API in-stream `response.failed` for rate limit and context overflow.
+    let failed_rate_limit = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-rl\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-rl\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}}\n\n",
+    );
+    let failed_overflow = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-ovf\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-ovf\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Prompt is too long for context window\"}}}\n\n",
+    );
+    let resp_broker = Arc::new(ScriptedOutcomeBroker::new(vec![
+        make_response(
+            200,
+            &[("content-type", "text/event-stream")],
+            failed_rate_limit.as_bytes(),
+        ),
+        make_response(
+            200,
+            &[("content-type", "text/event-stream")],
+            failed_overflow.as_bytes(),
+        ),
+    ]));
+    let resp_cfg = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-4",
+        ProviderAccountAffinity::new("acct-rejected-resp").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+    .with_dialect(XaiApiDialect::Responses)
+    .with_retry_policy(RetryPolicy::no_retry());
+    let resp_provider = XaiProvider::new(resp_cfg, resp_broker).expect("responses provider");
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_resp_rl = resp_provider
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(
+                simple_user_plan(6, "resp rate limit", None),
+                ModelRequestOptions::new(),
+            ),
+            tx,
+        )
+        .await
+        .expect_err("response.failed rate limit must fail");
+    assert!(
+        matches!(
+            err_resp_rl,
+            SdkError::ProviderRejected {
+                status: 429,
+                retryable: true,
+                retry_after: None,
+                context_overflow: false,
+                ..
+            }
+        ),
+        "unexpected response.failed rate limit error: {err_resp_rl:?}"
+    );
+
+    let (tx, _rx) = mpsc::channel(8);
+    let err_resp_ovf = resp_provider
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(
+                simple_user_plan(7, "resp overflow", None),
+                ModelRequestOptions::new(),
+            ),
+            tx,
+        )
+        .await
+        .expect_err("response.failed context overflow must fail");
+    assert!(
+        matches!(
+            err_resp_ovf,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                retry_after: None,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "unexpected response.failed overflow error: {err_resp_ovf:?}"
+    );
+}
+
+#[tokio::test]
+async fn pre_response_connection_lost_retries_and_recovers_while_timed_out_fails_immediately() {
+    let ok_response = HttpBrokerResponse {
+        status: 200,
+        headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: br#"{"id":"chatcmpl-conn-recovered","choices":[{"index":0,"message":{"role":"assistant","content":"Recovered after connection reset"},"finish_reason":"stop"}]}"#.to_vec(),
+        final_url: "https://api.x.ai/v1/chat/completions".to_owned(),
+        redirect_count: 0,
+    };
+
+    // Pre-response `ConnectionLost` retries and recovers via `is_retryable_sdk_error`.
+    let conn_broker = Arc::new(ScriptedOutcomeBroker::new(vec![
+        Err(SdkError::connection_lost("connection reset by peer")),
+        Ok(ok_response),
+    ]));
+    let cfg = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-4",
+        ProviderAccountAffinity::new("acct-conn-retry").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+    .with_retry_policy(
+        RetryPolicy::default()
+            .with_max_attempts(3)
+            .with_base_delay(Duration::from_millis(10)),
+    );
+    let provider = XaiProvider::new(cfg.clone(), Arc::clone(&conn_broker) as _)
+        .expect("provider")
+        .with_retry_sleep(|_| std::future::ready(()));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let turn = provider
+        .stream_turn_typed(simple_user_plan(1, "retry conn lost", None), tx)
+        .await
+        .expect("pre-response ConnectionLost must retry and succeed");
+    assert_eq!(turn.response_id.as_deref(), Some("chatcmpl-conn-recovered"));
+    assert_eq!(conn_broker.calls.load(Ordering::SeqCst), 2);
+
+    // Pre-response `TimedOut` NEVER retries.
+    let timeout_broker = Arc::new(ScriptedOutcomeBroker::new(vec![Err(SdkError::TimedOut(
+        "request timed out".to_owned(),
+    ))]));
+    let timeout_provider = XaiProvider::new(cfg, Arc::clone(&timeout_broker) as _)
+        .expect("timeout provider")
+        .with_retry_sleep(|_| std::future::ready(()));
+    let (tx, _rx) = mpsc::channel(8);
+    let err = timeout_provider
+        .stream_turn_typed(simple_user_plan(2, "never retry timeout", None), tx)
+        .await
+        .expect_err("TimedOut must fail immediately without retry");
+    assert!(matches!(err, XaiError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(timeout_broker.calls.load(Ordering::SeqCst), 1);
 }

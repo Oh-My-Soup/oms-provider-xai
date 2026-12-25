@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     BlobRef, ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
+    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, TokenUsage, ToolCallSpec,
 };
 use oms_provider_support::{
     ReplayPayloadStore,
@@ -32,11 +32,53 @@ use crate::{
 pub(crate) struct StagedTurnOutcome {
     pub(crate) outcome: XaiTurnOutcome,
     pending_replay_blob: Option<(BlobRef, Vec<u8>)>,
+    staged_events: Vec<ProviderEvent>,
     terminal_events: Vec<ProviderEvent>,
 }
 
 impl StagedTurnOutcome {
-    /// Persist any staged replay payload and emit all staged terminal events in order.
+    /// Fold token usage from earlier discarded empty-completion retry attempts into the committed
+    /// turn result and terminal events so total billed token usage is preserved across retries.
+    pub(crate) fn add_prior_usage(&mut self, prior: TokenUsage) {
+        if prior == TokenUsage::default() {
+            return;
+        }
+        let total = &mut self.outcome.turn.usage;
+        total.input_tokens = total.input_tokens.saturating_add(prior.input_tokens);
+        total.output_tokens = total.output_tokens.saturating_add(prior.output_tokens);
+        total.cached_input_tokens = total
+            .cached_input_tokens
+            .saturating_add(prior.cached_input_tokens);
+        total.reasoning_tokens = total
+            .reasoning_tokens
+            .saturating_add(prior.reasoning_tokens);
+        let updated_usage = *total;
+
+        let mut updated_usage_event = false;
+        for event in &mut self.terminal_events {
+            match event {
+                ProviderEvent::UsageUpdate(usage) => {
+                    *usage = updated_usage;
+                    updated_usage_event = true;
+                }
+                ProviderEvent::Completed(turn) => {
+                    turn.usage = updated_usage;
+                }
+                _ => {}
+            }
+        }
+        if !updated_usage_event {
+            let insert_at = self
+                .terminal_events
+                .iter()
+                .position(|event| matches!(event, ProviderEvent::Completed(_)))
+                .unwrap_or(self.terminal_events.len());
+            self.terminal_events
+                .insert(insert_at, ProviderEvent::UsageUpdate(updated_usage));
+        }
+    }
+
+    /// Persist any staged replay payload and emit all staged and terminal events in order.
     pub(crate) async fn commit(
         self,
         event_tx: &mpsc::Sender<ProviderEvent>,
@@ -44,6 +86,9 @@ impl StagedTurnOutcome {
     ) -> Result<XaiTurnOutcome, XaiError> {
         if let (Some((blob_ref, bytes)), Some(store)) = (self.pending_replay_blob, replay_store) {
             store.store_bytes(blob_ref, bytes);
+        }
+        for event in self.staged_events {
+            send_event(event_tx, event).await?;
         }
         for event in self.terminal_events {
             send_event(event_tx, event).await?;
@@ -55,6 +100,7 @@ impl StagedTurnOutcome {
 pub(super) fn finalize_xai_turn_staged(
     mut acc: XaiStreamAccumulator,
     ctx: &ParseContext,
+    staged_events: Vec<ProviderEvent>,
 ) -> Result<StagedTurnOutcome, XaiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
@@ -114,6 +160,7 @@ pub(super) fn finalize_xai_turn_staged(
                 replay_payload: None,
             },
             pending_replay_blob: None,
+            staged_events,
             terminal_events,
         });
     }
@@ -153,6 +200,7 @@ pub(super) fn finalize_xai_turn_staged(
                 replay_payload: None,
             },
             pending_replay_blob: None,
+            staged_events,
             terminal_events,
         });
     }
@@ -311,6 +359,7 @@ pub(super) fn finalize_xai_turn_staged(
             replay_payload,
         },
         pending_replay_blob,
+        staged_events,
         terminal_events,
     })
 }

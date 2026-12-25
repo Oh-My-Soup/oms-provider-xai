@@ -84,13 +84,23 @@ impl<'a> EncodeOptions<'a> {
 /// Maximum number of `stop` sequences accepted by xAI Chat Completions.
 pub const MAX_XAI_STOP_SEQUENCES: usize = 4;
 
+/// Format an explicit text placeholder when an inline image cannot be encoded.
+pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
+    let clean_mime: String = scrub_error_label(media_type)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    format!("[image_ref: {clean_mime} {blob_ref}]")
+}
+
 /// Resolve and encode a canonical [`oms_contracts::ContentBlock::ImageRef`] when an
-/// [`ImagePayloadResolver`] is attached, returning `Ok(None)` when no resolver is configured so
-/// callers preserve placeholder text across merge boundaries (RFC-0003 GV-61).
+/// [`ImagePayloadResolver`] is attached, degrading missing payloads, unsupported media types
+/// (including `image/gif` and non-raster types), empty payloads, and oversized payloads (>20 MiB)
+/// to `Ok(None)` so callers emit an explicit `[image_ref: ...]` text placeholder instead of
+/// wedging subsequent turns of the session.
 ///
-/// When a resolver is present, validates `media_type` against xAI's supported raster types
-/// (`image/png`, `image/jpeg`, `image/webp`; rejecting `image/gif` and non-raster types) before
-/// reading payload bytes.
+/// Integrity failures ([`ImageEncodeError::NotContentAddressed`] and
+/// [`ImageEncodeError::DigestMismatch`]) remain fail-closed errors (`CS-34`).
 pub(super) fn encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,
@@ -99,19 +109,26 @@ pub(super) fn encode_image_ref(
     let Some(resolver) = image_resolver else {
         return Ok(None);
     };
-    match validate_image_media_type(media_type)? {
-        AllowedImageMime::Png | AllowedImageMime::Jpeg | AllowedImageMime::Webp => {}
-        AllowedImageMime::Gif => {
-            return Err(XaiError::ImageEncode(
-                ImageEncodeError::UnsupportedMediaType {
-                    media_type: scrub_error_label(media_type),
-                },
-            ));
+    match validate_image_media_type(media_type) {
+        Ok(AllowedImageMime::Png | AllowedImageMime::Jpeg | AllowedImageMime::Webp) => {}
+        Ok(AllowedImageMime::Gif) | Err(ImageEncodeError::UnsupportedMediaType { .. }) => {
+            return Ok(None);
         }
+        Err(other) => return Err(XaiError::ImageEncode(other)),
     }
-    Ok(Some(resolve_and_encode_image_ref(
-        blob_ref, media_type, resolver, None,
-    )?))
+    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
+        Ok(encoded) => Ok(Some(encoded)),
+        Err(
+            ImageEncodeError::UnsupportedMediaType { .. }
+            | ImageEncodeError::MissingPayload { .. }
+            | ImageEncodeError::EmptyPayload { .. }
+            | ImageEncodeError::PayloadTooLarge { .. },
+        ) => Ok(None),
+        Err(
+            err @ (ImageEncodeError::NotContentAddressed { .. }
+            | ImageEncodeError::DigestMismatch(_)),
+        ) => Err(XaiError::ImageEncode(err)),
+    }
 }
 
 /// Map a [`ServiceTier`] hint to xAI's native `service_tier` wire token.

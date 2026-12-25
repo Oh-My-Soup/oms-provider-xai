@@ -10,8 +10,8 @@ use oms_contracts::{
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
-    AtomicEpochProvider, CancelSignal, Clock, EpochProvider, EpochSnapshot, FixedClock,
-    StaticEpochProvider, SystemClock,
+    AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
+    SystemClock,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -365,6 +365,10 @@ pub struct XaiConfig {
     #[serde(default = "default_true")]
     pub include_stream_usage: bool,
     /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`, `CS-37`).
+    ///
+    /// When the caller drives retries or model fallbacks in `oms-runtime` via `RetryFallbackChain`,
+    /// set this to [`RetryPolicy::no_retry`] so the provider surfaces [`oms_sdk::SdkError::ProviderRejected`]
+    /// immediately without nesting retries inside the runtime loop.
     #[serde(default)]
     pub retry_policy: RetryPolicy,
 }

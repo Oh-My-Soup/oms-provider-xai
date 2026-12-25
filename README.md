@@ -20,10 +20,10 @@ Chat Completions is used by default. An endpoint ending in `/responses` switches
 
 ## Behavior
 
-- Replies are streamed as they arrive. `timeout_ms` limits the wait for each attempt without new data; timeouts and lost connections are treated as unknown outcomes (RFC-0001 §2.2) and are not retried automatically.
-- Before any assistant output delta is emitted, transient HTTP failures (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`, honoring `Retry-After`) and benign empty completions are retried under `XaiConfig::retry_policy`, so a turn can wait for a minute or longer before failing.
-- Canonical `ImageRef` blocks in user messages are resolved via `ImagePayloadResolver` into native `image_url` (Chat Completions) or `input_image` (Responses) blocks for PNG, JPEG, and WebP images, falling back to `[image_ref: ...]` placeholder text when no resolver is configured.
-- `ModelRequestOptions` forwards supported sampling parameters (`temperature`, `top_p`, `max_tokens`/`max_output_tokens`, and up to 4 `stop` sequences on non-reasoning Chat Completions models) and maps `ServiceTier::Fast`/`UltraFast` to `"service_tier": "priority"`.
+- Replies are streamed as they arrive. `timeout_ms` limits the wait for each attempt without new data; timeouts and errors after a response has started are treated as unknown outcomes (RFC-0001 §2.2) and are not retried automatically.
+- Before any response or assistant output delta is emitted, transient HTTP failures (`408`, `424`, `429`, `500`, `502`, `503`, `504`, `529`, honoring `Retry-After`), connections lost before a response starts, and benign empty completions are retried under `XaiConfig::retry_policy`, so a turn can wait for a minute or longer before failing.
+- Canonical `ImageRef` blocks in user messages are resolved via `ImagePayloadResolver` into native `image_url` (Chat Completions) or `input_image` (Responses) blocks for PNG, JPEG, and WebP images. When no resolver is configured or an image cannot be encoded (missing, empty, >20 MiB, or unsupported MIME type), it degrades to `[image_ref: ...]` placeholder text; digest mismatches and non-content-addressed refs still fail closed.
+- `ModelRequestOptions` forwards supported sampling parameters (`temperature`, `top_p`, `max_tokens`/`max_output_tokens`, `top_k` on Responses, and up to 4 `stop` sequences on non-reasoning Chat Completions models) and maps `ServiceTier::Fast`/`UltraFast` to `"service_tier": "priority"`. Unsupported parameters return `XaiError::UnsupportedSampling` (`SdkError::InvalidArgument`).
 - With a `/v1/responses` endpoint, later turns send only what the server does not have. If the server lost the previous response, the full history is sent once.
 - A session can continue after a switch from a provider without call IDs. Its calls get an ID of the form `oms_call_<n>` in the request only.
 - Memory is sent as user messages. Only system instructions have the system role.

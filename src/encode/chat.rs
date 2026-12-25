@@ -14,11 +14,14 @@ use oms_provider_support::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{MAX_XAI_STOP_SEQUENCES, effective_model, encode_image_ref, wire_service_tier},
+    request::{
+        MAX_XAI_STOP_SEQUENCES, effective_model, encode_image_ref, image_placeholder_text,
+        wire_service_tier,
+    },
     tool_results::order_native_tool_results,
 };
 use crate::{
-    config::XaiConfig,
+    config::{XaiApiDialect, XaiConfig},
     error::{MalformedCorrelationKind, XaiError},
     model_rules::model_supports_stop,
 };
@@ -103,6 +106,14 @@ pub(super) fn encode_chat_completions_body(
     }
 
     if let Some(sampling) = sampling {
+        if sampling.top_k().is_some() {
+            return Err(XaiError::UnsupportedSampling {
+                parameter: "top_k",
+                model: model.to_owned(),
+                dialect: XaiApiDialect::ChatCompletions,
+                reason: "xAI Chat Completions API does not accept `top_k`".to_owned(),
+            });
+        }
         if let Some(temperature) = sampling.temperature() {
             body.insert("temperature".to_owned(), json!(temperature));
         }
@@ -112,20 +123,26 @@ pub(super) fn encode_chat_completions_body(
         let stop_sequences = sampling.stop_sequences();
         if !stop_sequences.is_empty() {
             if !model_supports_stop(model) {
-                return Err(XaiError::InvalidConfig(format!(
-                    "xAI reasoning model `{model}` does not support `stop` sequences"
-                )));
+                return Err(XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model: model.to_owned(),
+                    dialect: XaiApiDialect::ChatCompletions,
+                    reason: "xAI reasoning models do not support `stop` sequences".to_owned(),
+                });
             }
             if stop_sequences.len() > MAX_XAI_STOP_SEQUENCES {
-                return Err(XaiError::InvalidConfig(format!(
-                    "xAI Chat Completions accepts at most {MAX_XAI_STOP_SEQUENCES} stop sequences, got {}",
-                    stop_sequences.len()
-                )));
+                return Err(XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model: model.to_owned(),
+                    dialect: XaiApiDialect::ChatCompletions,
+                    reason: format!(
+                        "xAI Chat Completions accepts at most {MAX_XAI_STOP_SEQUENCES} stop sequences, got {}",
+                        stop_sequences.len()
+                    ),
+                });
             }
             body.insert("stop".to_owned(), json!(stop_sequences));
         }
-        // `top_k` is validated fail-closed by `ModelRequestOptions::validate`, but omitted on the
-        // wire because xAI's OpenAI-compatible Chat Completions API does not accept `top_k`.
     }
 
     if let Some(tier) = model_options.and_then(|opts| wire_service_tier(opts.service_tier)) {
@@ -202,8 +219,8 @@ fn encode_chat_message_slice(
                                     encoded.to_openai_chat_image_url_block(),
                                 ));
                             } else {
-                                parts.push(ChatContentPart::Text(format!(
-                                    "[image_ref: {media_type} {blob_ref}]"
+                                parts.push(ChatContentPart::Text(image_placeholder_text(
+                                    blob_ref, media_type,
                                 )));
                             }
                         }

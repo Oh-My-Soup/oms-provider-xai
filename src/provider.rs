@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -18,13 +18,13 @@ use async_trait::async_trait;
 use oms_contracts::{
     ConnectionEpoch, CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions,
     ProjectionConstraints, ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan,
-    ProviderTurnResult,
+    ProviderTurnResult, TokenUsage,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
-    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, classify_http_response,
-    estimate_plan_tokens, execute_pre_delta_with_retry, is_benign_empty_completion,
-    sleep_or_receiver_closed,
+    EventGate, ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ProjectionOutline,
+    ReplayPayloadStore, ResponseBody, RetryPolicy, RetryableHttpOutcome, TurnAckTracker,
+    classify_http_response, estimate_plan_tokens, execute_pre_delta_with_retry,
+    is_benign_empty_completion, is_retryable_sdk_error, sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -125,7 +125,8 @@ impl XaiProvider {
     }
 
     /// Inject a custom async sleep function for retry backoff delays (defaults to
-    /// `tokio::time::sleep`). Useful for deterministic, instant tests of `Retry-After` waits.
+    /// [`sleep_or_receiver_closed`]). Useful for deterministic, instant tests of `Retry-After`
+    /// waits.
     pub fn with_retry_sleep<F, Fut>(mut self, sleep: F) -> Self
     where
         F: Fn(Duration) -> Fut + Send + Sync + 'static,
@@ -259,11 +260,12 @@ impl XaiProvider {
             options: &options,
             conn_epoch,
             encoded: Mutex::new(initial_encoded),
-            ack_sent: AtomicBool::new(false),
+            ack_tracker: TurnAckTracker::new(),
+            usage: Mutex::new(EmptyAttemptUsage::default()),
             event_tx: &event_tx,
         };
 
-        let staged = execute_pre_delta_with_retry(
+        let mut staged = execute_pre_delta_with_retry(
             &policy,
             &cancel,
             self.clock.as_ref(),
@@ -278,6 +280,12 @@ impl XaiProvider {
             PreDeltaRetryError::Attempt(err) => err,
         })?;
 
+        let discarded = state
+            .usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .discarded;
+        staged.add_prior_usage(discarded);
         staged.commit(&event_tx, self.replay_store.as_deref()).await
     }
 
@@ -285,16 +293,49 @@ impl XaiProvider {
         &self,
         state: &RetryAttemptState<'_>,
     ) -> PreDeltaAttemptOutcome<StagedTurnOutcome, XaiError> {
+        state
+            .usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .promote_pending_to_discarded();
+
+        match self.execute_attempt(state).await {
+            Ok((staged, emitted_any_delta)) => {
+                if is_benign_empty_completion(&staged.outcome.turn, emitted_any_delta) {
+                    state
+                        .usage
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .pending = Some(staged.outcome.turn.usage);
+                    PreDeltaAttemptOutcome::EmptyCompletion {
+                        result: staged,
+                        emitted_any_delta,
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::Completed(staged)
+                }
+            }
+            Err(AttemptFailure::Retryable { error, retry_after }) => {
+                PreDeltaAttemptOutcome::RetryableError {
+                    error,
+                    emitted_any_delta: false,
+                    retry_after,
+                }
+            }
+            Err(AttemptFailure::Fatal(error)) => PreDeltaAttemptOutcome::FatalError(error),
+        }
+    }
+
+    async fn execute_attempt(
+        &self,
+        state: &RetryAttemptState<'_>,
+    ) -> Result<(StagedTurnOutcome, bool), AttemptFailure> {
         if state.event_tx.is_closed() {
-            return PreDeltaAttemptOutcome::FatalError(XaiError::StreamReceiverClosed);
+            return Err(AttemptFailure::Fatal(XaiError::StreamReceiverClosed));
         }
 
         let mut encoded = Arc::clone(&state.encoded.lock().unwrap_or_else(PoisonError::into_inner));
-
-        let opened = match self.open_response(&encoded).await {
-            Ok(outcome) => outcome,
-            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-        };
+        let opened = self.open_response_or_classify(&encoded).await?;
 
         let server_lost_response = encoded.strategy == RequestReplayStrategy::Continuation
             && opened.as_ref().is_err_and(|rejection| {
@@ -302,17 +343,14 @@ impl XaiProvider {
             });
 
         let opened = if server_lost_response {
-            let fallback_encoded = match self.encode(state.plan, state.options, true) {
-                Ok(reencoded) => Arc::new(reencoded),
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-            };
+            let fallback_encoded = Arc::new(
+                self.encode(state.plan, state.options, true)
+                    .map_err(AttemptFailure::Fatal)?,
+            );
             *state.encoded.lock().unwrap_or_else(PoisonError::into_inner) =
                 Arc::clone(&fallback_encoded);
             encoded = fallback_encoded;
-            match self.open_response(&encoded).await {
-                Ok(outcome) => outcome,
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-            }
+            self.open_response_or_classify(&encoded).await?
         } else {
             opened
         };
@@ -327,14 +365,13 @@ impl XaiProvider {
                     now_unix_ms,
                 ) {
                     RetryableHttpOutcome::Retryable { retry_after, .. } => {
-                        PreDeltaAttemptOutcome::RetryableError {
-                            error: rejection.into_error(),
-                            emitted_any_delta: false,
+                        Err(AttemptFailure::Retryable {
+                            error: rejection.into_error(true, retry_after),
                             retry_after,
-                        }
+                        })
                     }
                     RetryableHttpOutcome::NonRetryable { .. } | RetryableHttpOutcome::Success => {
-                        PreDeltaAttemptOutcome::FatalError(rejection.into_error())
+                        Err(AttemptFailure::Fatal(rejection.into_error(false, None)))
                     }
                 };
             }
@@ -353,75 +390,69 @@ impl XaiProvider {
             continuation_ttl_ms: self.config.continuation_ttl_ms,
         };
         let thinking_callback = self.thinking_callback.as_ref();
-        let ack_suppressed = state.ack_sent.load(Ordering::Acquire);
 
-        let is_sse = match response.is_sse().await {
-            Ok(flag) => flag,
-            Err(sdk_err) => return PreDeltaAttemptOutcome::FatalError(XaiError::Broker(sdk_err)),
-        };
+        // Once the HTTP response has started, transport and parsing errors are final so an
+        // in-flight turn is never replayed blindly (`R9`, RFC-0001 §2.2).
+        let is_sse = response
+            .is_sse()
+            .await
+            .map_err(|sdk_err| AttemptFailure::Fatal(XaiError::Broker(sdk_err)))?;
 
-        let (staged, emitted_any_delta) = if is_sse {
-            let mut parser = XaiFrameParser::new(
+        if is_sse {
+            let mut parser = XaiFrameParser::new_retry_aware(
                 &parse_ctx,
                 &self.logical_call_ids,
                 state.event_tx,
+                state.ack_tracker.clone(),
                 thinking_callback,
-                ack_suppressed,
             );
             let mut frames = response.into_frames();
-            loop {
-                let step = match frames.next_frame().await {
-                    Ok(Some(frame)) => parser.push(&frame).await,
-                    Ok(None) => Ok(true),
-                    Err(frame_err) => Err(XaiError::from(frame_err)),
-                };
-                if parser.ack_seen() {
-                    state.ack_sent.store(true, Ordering::Release);
-                }
-                match step {
-                    Ok(false) => {}
-                    Ok(true) => break,
-                    Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+            while let Some(frame) = frames
+                .next_frame()
+                .await
+                .map_err(|frame_err| AttemptFailure::Fatal(XaiError::from(frame_err)))?
+            {
+                if parser.push(&frame).await.map_err(AttemptFailure::Fatal)? {
+                    break;
                 }
             }
             let emitted = parser.emitted_any_delta();
-            match parser.finish_staged() {
-                Ok(staged) => (staged, emitted),
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-            }
+            let staged = parser.finish_staged().map_err(AttemptFailure::Fatal)?;
+            Ok((staged, emitted))
         } else {
-            let body_bytes = match response.read_to_end().await {
-                Ok(bytes) => bytes,
-                Err(sdk_err) => {
-                    return PreDeltaAttemptOutcome::FatalError(XaiError::Broker(sdk_err));
-                }
-            };
-            let (staged_res, ack_seen, emitted) = parse_xai_body_staged(
+            let body_bytes = response
+                .read_to_end()
+                .await
+                .map_err(|sdk_err| AttemptFailure::Fatal(XaiError::Broker(sdk_err)))?;
+            let gate = EventGate::pre_delta_with_ack(state.event_tx, state.ack_tracker.clone());
+            parse_xai_body_staged(
                 &body_bytes,
                 &parse_ctx,
                 &self.logical_call_ids,
-                state.event_tx,
+                gate,
                 thinking_callback,
-                ack_suppressed,
             )
-            .await;
-            if ack_seen {
-                state.ack_sent.store(true, Ordering::Release);
-            }
-            match staged_res {
-                Ok(staged) => (staged, emitted),
-                Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
-            }
-        };
-
-        if is_benign_empty_completion(&staged.outcome.turn, emitted_any_delta) {
-            PreDeltaAttemptOutcome::EmptyCompletion {
-                result: staged,
-                emitted_any_delta,
-            }
-        } else {
-            PreDeltaAttemptOutcome::Completed(staged)
+            .await
+            .map_err(AttemptFailure::Fatal)
         }
+    }
+
+    async fn open_response_or_classify(
+        &self,
+        encoded: &EncodedXaiRequest,
+    ) -> Result<Result<ResponseBody, HttpRejection>, AttemptFailure> {
+        self.open_response(encoded).await.map_err(|error| {
+            let retryable =
+                matches!(&error, XaiError::Broker(sdk_err) if is_retryable_sdk_error(sdk_err));
+            if retryable {
+                AttemptFailure::Retryable {
+                    error,
+                    retry_after: None,
+                }
+            } else {
+                AttemptFailure::Fatal(error)
+            }
+        })
     }
 
     fn sleep_for_retry(
@@ -528,9 +559,47 @@ impl Provider for XaiProvider {
         envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
+        envelope.validate()?;
         self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
+    }
+}
+
+enum AttemptFailure {
+    Retryable {
+        error: XaiError,
+        retry_after: Option<Duration>,
+    },
+    Fatal(XaiError),
+}
+
+#[derive(Default)]
+struct EmptyAttemptUsage {
+    pending: Option<TokenUsage>,
+    discarded: TokenUsage,
+}
+
+impl EmptyAttemptUsage {
+    fn promote_pending_to_discarded(&mut self) {
+        if let Some(prev) = self.pending.take() {
+            self.discarded.input_tokens = self
+                .discarded
+                .input_tokens
+                .saturating_add(prev.input_tokens);
+            self.discarded.output_tokens = self
+                .discarded
+                .output_tokens
+                .saturating_add(prev.output_tokens);
+            self.discarded.cached_input_tokens = self
+                .discarded
+                .cached_input_tokens
+                .saturating_add(prev.cached_input_tokens);
+            self.discarded.reasoning_tokens = self
+                .discarded
+                .reasoning_tokens
+                .saturating_add(prev.reasoning_tokens);
+        }
     }
 }
 
@@ -539,7 +608,8 @@ struct RetryAttemptState<'a> {
     options: &'a ModelRequestOptions,
     conn_epoch: ConnectionEpoch,
     encoded: Mutex<Arc<EncodedXaiRequest>>,
-    ack_sent: AtomicBool,
+    ack_tracker: TurnAckTracker,
+    usage: Mutex<EmptyAttemptUsage>,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
 }
 
@@ -551,12 +621,14 @@ struct HttpRejection {
 }
 
 impl HttpRejection {
-    fn into_error(self) -> XaiError {
+    fn into_error(self, retryable: bool, retry_after: Option<Duration>) -> XaiError {
         let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&self.body);
         XaiError::HttpStatus {
             status: self.status,
             provider_code,
             body_excerpt,
+            retryable,
+            retry_after,
         }
     }
 }

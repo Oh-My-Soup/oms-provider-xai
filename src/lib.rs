@@ -24,15 +24,18 @@
 //! - **Refusal Isolation**: A refused or content-filtered turn returns no content, tool calls,
 //!   replay attachments or continuation.
 //! - **Pre-Delta Transient & Empty-Completion Retries (`R9`, `R13`)**: Retries transient HTTP
-//!   statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) honoring `Retry-After` headers
-//!   and benign empty completions strictly before any assistant delta is emitted downstream.
+//!   statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`, honoring `Retry-After`),
+//!   pre-response lost connections (`is_retryable_sdk_error`), and benign empty completions
+//!   strictly before any assistant delta is emitted downstream.
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves and base64-encodes supported
 //!   raster images (`image/png`, `image/jpeg`, `image/webp`) into `image_url` (Chat Completions) /
-//!   `input_image` (Responses) wire blocks when an [`ImagePayloadResolver`] is configured, falling
-//!   back to `[image_ref: ...]` placeholder text otherwise.
+//!   `input_image` (Responses) wire blocks when an [`ImagePayloadResolver`] is configured,
+//!   degrading missing, unsupported-MIME, empty, and oversized (>20 MiB) images to `[image_ref: ...]`
+//!   placeholder text while failing closed on digest mismatches and non-content-addressed refs.
 //! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
-//!   mapping supported `SamplingParams` and `ServiceTier` onto wire requests while keeping
-//!   `stream_turn` 100% backwards-compatible.
+//!   mapping supported `SamplingParams` (`temperature`, `top_p`, `max_tokens`/`max_output_tokens`,
+//!   `top_k` on Responses, and up to 4 `stop` sequences on non-reasoning Chat Completions models)
+//!   and `ServiceTier` onto wire requests while keeping `stream_turn` 100% backwards-compatible.
 //! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
 
 #![forbid(unsafe_code)]
@@ -45,7 +48,7 @@ pub mod parse;
 pub mod provider;
 
 pub use config::{
-    AtomicEpochProvider, CancelSignal, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
+    AtomicEpochProvider, Clock, DEFAULT_COMPAT_CLASS, DEFAULT_CONTINUATION_TTL_MS,
     DEFAULT_ENCODING_REV, DEFAULT_TIMEOUT_MS, EpochProvider, EpochSnapshot, FixedClock,
     LiveSearchConfig, LiveSearchMode, LogicalCallIdAllocator, PROVIDER_ID, PROVIDER_MODULE_ID,
     PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock,

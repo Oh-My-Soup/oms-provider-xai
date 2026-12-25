@@ -14,11 +14,11 @@ use oms_provider_support::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, wire_service_tier},
+    request::{effective_model, encode_image_ref, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
-    config::XaiConfig,
+    config::{XaiApiDialect, XaiConfig},
     error::{MalformedCorrelationKind, XaiError},
 };
 
@@ -88,11 +88,9 @@ pub(super) fn encode_responses_body(
         &mut input_items,
     )?;
 
+    let model = effective_model(config, plan);
     let mut body = Map::new();
-    body.insert(
-        "model".to_owned(),
-        Value::String(effective_model(config, plan).to_owned()),
-    );
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
     body.insert("input".to_owned(), Value::Array(input_items));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
 
@@ -126,13 +124,17 @@ pub(super) fn encode_responses_body(
         if let Some(top_p) = sampling.top_p() {
             body.insert("top_p".to_owned(), json!(top_p));
         }
-        if !sampling.stop_sequences().is_empty() {
-            return Err(XaiError::InvalidConfig(
-                "xAI Responses API does not support `stop` sequences".to_owned(),
-            ));
+        if let Some(top_k) = sampling.top_k() {
+            body.insert("top_k".to_owned(), json!(top_k));
         }
-        // `top_k` is validated fail-closed by `ModelRequestOptions::validate` and omitted on
-        // `/v1/responses` where xAI does not accept `top_k`.
+        if !sampling.stop_sequences().is_empty() {
+            return Err(XaiError::UnsupportedSampling {
+                parameter: "stop",
+                model: model.to_owned(),
+                dialect: XaiApiDialect::Responses,
+                reason: "xAI Responses API does not support `stop` sequences".to_owned(),
+            });
+        }
     }
 
     if let Some(tier) = input
@@ -214,7 +216,7 @@ fn encode_responses_message_slice(
                             } else {
                                 content_parts.push(json!({
                                     "type": "input_text",
-                                    "text": format!("[image_ref: {media_type} {blob_ref}]"),
+                                    "text": image_placeholder_text(blob_ref, media_type),
                                 }));
                             }
                         }

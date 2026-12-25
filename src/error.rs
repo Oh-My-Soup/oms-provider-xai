@@ -1,15 +1,20 @@
 //! Error definitions for `oms-provider-xai` (RFC-0001 §4.4 Slot 1, B4, B5, R19).
 
+use std::time::Duration;
+
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ResponseFrameError, SseUtf8Error,
-    UnresolvedContribution, WireCallIdConflict, scrub_error_label,
+    StreamReceiverClosed, UnresolvedContribution, WireCallIdConflict, is_retryable_http_status,
+    scrub_error_label,
 };
 pub use oms_provider_support::{
     call_correlation::MalformedCorrelationKind, media::ImageEncodeError,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
+
+use crate::config::XaiApiDialect;
 
 /// How xAI reports errors in JSON responses and stream frames.
 pub(crate) const ERROR_FORMAT: JsonErrorFormat =
@@ -47,12 +52,26 @@ pub enum XaiError {
     #[error("invalid xAI provider config: {0}")]
     InvalidConfig(String),
 
+    /// Per-request sampling parameter is unsupported by the selected xAI model or wire dialect
+    /// (`CS-32`).
+    #[error(
+        "unsupported sampling parameter `{parameter}` for xAI model `{model}` ({dialect}): {reason}"
+    )]
+    UnsupportedSampling {
+        parameter: &'static str,
+        model: String,
+        dialect: XaiApiDialect,
+        reason: String,
+    },
+
     /// HTTP credential broker returned a non-2xx HTTP status code.
     #[error("xAI HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
     HttpStatus {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// xAI emitted an explicit error event or failed response payload.
@@ -110,6 +129,12 @@ impl From<SseUtf8Error> for XaiError {
     }
 }
 
+impl From<StreamReceiverClosed> for XaiError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<WireCallIdConflict> for XaiError {
     fn from(conflict: WireCallIdConflict) -> Self {
         Self::MalformedNativeCorrelation {
@@ -138,6 +163,42 @@ impl From<XaiError> for SdkError {
             XaiError::InvalidConfig(msg) | XaiError::InvalidCacheRoutingKey(msg) => {
                 Self::InvalidArgument(msg)
             }
+            XaiError::UnsupportedSampling { .. } => Self::InvalidArgument(err.to_string()),
+            XaiError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow = status == 400
+                    && is_xai_context_overflow(provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            XaiError::ProviderError {
+                ref code,
+                ref message,
+            } => {
+                let context_overflow = is_xai_context_overflow(code.as_deref(), message);
+                let (status, retryable) = if context_overflow {
+                    (400, false)
+                } else {
+                    xai_provider_error_status_and_retryable(code.as_deref(), message)
+                };
+                Self::ProviderRejected {
+                    status,
+                    retryable,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
             XaiError::ImageEncode(ref image_err) => match image_err {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(image_err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
@@ -154,7 +215,82 @@ impl From<XaiError> for SdkError {
             XaiError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }
-            other => Self::Internal(other.to_string()),
+            XaiError::MalformedNativeCorrelation { .. }
+            | XaiError::IdOverflow(_)
+            | XaiError::MalformedResponse(_)
+            | XaiError::UnresolvedContribution(_)
+            | XaiError::Json(_) => Self::Internal(err.to_string()),
         }
     }
+}
+
+fn is_xai_context_overflow(code: Option<&str>, message: &str) -> bool {
+    let code_matches = code.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("context_length_exceeded")
+            || trimmed.eq_ignore_ascii_case("model_max_prompt_tokens_exceeded")
+            || trimmed.eq_ignore_ascii_case("prompt_too_long")
+    });
+    if code_matches {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    // Rate-limit throttling errors ("tokens per min" / "rate limit") are not context overflows.
+    if lower.contains("tokens per min") || lower.contains("rate limit") {
+        return false;
+    }
+    lower.contains("context_length_exceeded")
+        || lower.contains("model_max_prompt_tokens_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("maximum prompt length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds the context window")
+        || lower.contains("exceeds the maximum context")
+        || lower.contains("exceeds the token limit")
+}
+
+fn xai_provider_error_status_and_retryable(code: Option<&str>, message: &str) -> (u16, bool) {
+    if let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) {
+        if let Ok(status) = raw.parse::<u16>() {
+            return (status, is_retryable_http_status(status));
+        }
+        match raw.to_ascii_lowercase().as_str() {
+            "context_length_exceeded"
+            | "model_max_prompt_tokens_exceeded"
+            | "prompt_too_long"
+            | "invalid_request_error"
+            | "invalid_argument"
+            | "invalid_value"
+            | "bad_request" => return (400, false),
+            "authentication_error" | "invalid_api_key" | "unauthorized" => return (401, false),
+            "permission_denied" | "forbidden" | "insufficient_quota" => return (403, false),
+            "not_found"
+            | "model_not_found"
+            | "previous_response_not_found"
+            | "response_not_found" => return (404, false),
+            "timeout" | "request_timeout" => return (408, true),
+            "rate_limit_exceeded"
+            | "rate_limit"
+            | "too_many_requests"
+            | "resource_exhausted"
+            | "tokens_per_minute_limit_exceeded"
+            | "requests_per_minute_limit_exceeded" => return (429, true),
+            "server_error" | "internal_error" | "internal_server_error" => return (500, true),
+            "service_unavailable"
+            | "unavailable"
+            | "overloaded"
+            | "overloaded_error"
+            | "engine_overloaded_error" => return (503, true),
+            _ => {}
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("rate limit") || lower.contains("too many requests") {
+        return (429, true);
+    }
+    if lower.contains("overloaded") || lower.contains("temporarily unavailable") {
+        return (503, true);
+    }
+    (500, false)
 }
