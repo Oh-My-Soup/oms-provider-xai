@@ -8,7 +8,7 @@ use oms_contracts::{
     AuthorizationDomain, ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey,
     SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -364,6 +364,13 @@ pub struct XaiConfig {
     /// Whether to include `"stream_options": { "include_usage": true }` for Chat Completions.
     #[serde(default = "default_true")]
     pub include_stream_usage: bool,
+    /// Bounded pre-delta transient HTTP and empty-completion retry policy (`R9`, `R13`, `CS-37`).
+    ///
+    /// When the caller drives retries or model fallbacks in `oms-runtime` via `RetryFallbackChain`,
+    /// set this to [`RetryPolicy::no_retry`] so the provider surfaces [`oms_sdk::SdkError::ProviderRejected`]
+    /// immediately without nesting retries inside the runtime loop.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 #[expect(
@@ -392,6 +399,7 @@ impl fmt::Debug for XaiConfig {
             .field("continuation_ttl_ms", &self.continuation_ttl_ms)
             .field("stream", &self.stream)
             .field("include_stream_usage", &self.include_stream_usage)
+            .field("retry_policy", &self.retry_policy)
             .finish()
     }
 }
@@ -426,6 +434,7 @@ impl XaiConfig {
             continuation_ttl_ms: Some(DEFAULT_CONTINUATION_TTL_MS),
             stream: true,
             include_stream_usage: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -521,6 +530,12 @@ impl XaiConfig {
 
     pub fn with_include_stream_usage(mut self, include: bool) -> Self {
         self.include_stream_usage = include;
+        self
+    }
+
+    /// Configure the bounded pre-delta transient HTTP and empty-completion [`RetryPolicy`].
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

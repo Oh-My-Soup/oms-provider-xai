@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use oms_contracts::{
     AuthorizationDomain, ConnectionEpoch, ContentDigest, ExecutionOwner, LogicalCallId,
-    ProviderCallId, ProviderItemId, ProviderTurnResult, ReplayCompatibilityKey, TurnId,
+    ProviderCallId, ProviderItemId, ProviderTurnResult, ReplayCompatibilityKey, TokenUsage, TurnId,
 };
 pub use oms_provider_support::{
     ThinkingCallback, is_sse_response, parse_chat_token_usage as parse_token_usage,
@@ -22,7 +22,8 @@ mod finish;
 mod responses;
 mod stream;
 
-pub(crate) use stream::{XaiFrameParser, parse_xai_body_with_store};
+pub(crate) use finish::StagedTurnOutcome;
+pub(crate) use stream::{XaiFrameParser, parse_xai_body_staged};
 pub use stream::{parse_xai_body, parse_xai_sse_chunks, parse_xai_stream};
 
 /// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s and ephemeral
@@ -78,6 +79,9 @@ pub struct XaiTurnOutcome {
     pub turn: ProviderTurnResult,
     /// Deduplicated Live Search citation URLs observed on this turn.
     pub citations: Vec<String>,
+    /// Token usage of empty replies that were retried within this turn. It is not in
+    /// [`Self::turn`]`::usage`, which is the size of the current context.
+    pub discarded_empty_usage: Option<TokenUsage>,
     /// Durable replay payload whose SHA-256 digest matches the produced [`oms_contracts::ReplayAttachment`].
     pub replay_payload: Option<XaiReplayPayload>,
 }

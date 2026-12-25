@@ -124,7 +124,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(
             BrokerSecretEntry::new(handle.clone(), secret_literal, vec![origin], allowed_paths)
@@ -1314,7 +1315,11 @@ fn canned_provider(status: u16, body: &[u8]) -> XaiProvider {
         status,
         body: body.to_vec(),
     };
-    XaiProvider::new(canned_config(), Arc::new(broker)).expect("provider")
+    XaiProvider::new(
+        canned_config().with_retry_policy(oms_provider_xai::RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .expect("provider")
 }
 
 fn parse_ctx(dialect: XaiApiDialect) -> ParseContext {

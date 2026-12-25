@@ -1,15 +1,16 @@
 //! Chat Completions (`/v1/chat/completions`) wire parser.
 
 use oms_contracts::ProviderEvent;
-use oms_provider_support::{SseFrame, ThinkingCallback, parse_chat_token_usage, scrub_error_label};
+use oms_provider_support::{
+    EventGate, SseFrame, ThinkingCallback, parse_chat_token_usage, scrub_error_label,
+};
 use serde_json::Value;
-use tokio::sync::mpsc;
 
 use super::{
     ParseContext,
     stream::{
         PendingToolCall, ReplyEnd, XaiStreamAccumulator, emit_thinking_delta, ensure_acknowledged,
-        send_event, wire_index,
+        wire_index,
     },
 };
 use crate::{
@@ -22,7 +23,7 @@ pub(super) async fn process_chat_sse_frame(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, XaiError> {
     let trimmed = frame.data.trim();
@@ -48,7 +49,7 @@ pub(super) async fn process_chat_sse_frame(
         return Err(XaiError::ProviderError { code, message });
     }
 
-    ingest_chat_chunk(&payload, acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+    ingest_chat_chunk(&payload, acc, ctx, id_alloc, gate, thinking_cb).await?;
     Ok(false)
 }
 
@@ -57,7 +58,7 @@ pub(super) async fn ingest_chat_chunk(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), XaiError> {
     if acc.response_id.is_none() {
@@ -69,7 +70,7 @@ pub(super) async fn ingest_chat_chunk(
             acc.response_id = Some(id.to_owned());
         }
     }
-    ensure_acknowledged(acc, ctx, event_tx).await?;
+    ensure_acknowledged(acc, ctx, gate).await?;
 
     if let Some(citations) = payload.get("citations") {
         acc.ingest_citations_value(citations);
@@ -97,7 +98,7 @@ pub(super) async fn ingest_chat_chunk(
                 if let Some(citations) = delta.get("citations") {
                     acc.ingest_citations_value(citations);
                 }
-                ingest_chat_delta(acc, delta, id_alloc, event_tx, thinking_cb).await?;
+                ingest_chat_delta(acc, delta, id_alloc, gate, thinking_cb).await?;
             }
         }
     }
@@ -109,7 +110,7 @@ async fn ingest_chat_delta(
     acc: &mut XaiStreamAccumulator,
     obj: &Value,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), XaiError> {
     if let Some(refusal) = obj.get("refusal").and_then(Value::as_str) {
@@ -131,19 +132,16 @@ async fn ingest_chat_delta(
         });
 
     if let Some(r_delta) = reasoning_delta {
-        emit_thinking_delta(acc, r_delta, event_tx, thinking_cb).await?;
+        emit_thinking_delta(acc, r_delta, gate, thinking_cb).await?;
     }
 
     // 2. Visible `delta.content`.
     if let Some(content_str) = obj.get("content").and_then(Value::as_str) {
         if !content_str.is_empty() {
             acc.text_buf.push_str(content_str);
-            send_event(
-                event_tx,
-                ProviderEvent::TextDelta {
-                    delta: content_str.to_owned(),
-                },
-            )
+            gate.send(ProviderEvent::TextDelta {
+                delta: content_str.to_owned(),
+            })
             .await?;
         }
     } else if let Some(parts) = obj.get("content").and_then(Value::as_array) {
@@ -157,7 +155,7 @@ async fn ingest_chat_delta(
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
                     {
-                        emit_thinking_delta(acc, text, event_tx, thinking_cb).await?;
+                        emit_thinking_delta(acc, text, gate, thinking_cb).await?;
                     }
                 }
                 "refusal" => {
@@ -175,12 +173,9 @@ async fn ingest_chat_delta(
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
                             acc.text_buf.push_str(text);
-                            send_event(
-                                event_tx,
-                                ProviderEvent::TextDelta {
-                                    delta: text.to_owned(),
-                                },
-                            )
+                            gate.send(ProviderEvent::TextDelta {
+                                delta: text.to_owned(),
+                            })
                             .await?;
                         }
                     }
@@ -277,13 +272,10 @@ async fn ingest_chat_delta(
             };
 
             if !fn_args_delta.is_empty() {
-                send_event(
-                    event_tx,
-                    ProviderEvent::ToolCallArgumentsDelta {
-                        logical_call_id: logical_id,
-                        delta_json: fn_args_delta.to_owned(),
-                    },
-                )
+                gate.send(ProviderEvent::ToolCallArgumentsDelta {
+                    logical_call_id: logical_id,
+                    delta_json: fn_args_delta.to_owned(),
+                })
                 .await?;
             }
         }

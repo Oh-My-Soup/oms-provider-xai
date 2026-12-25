@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
-    ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, SamplingParams, ToolCallSpec,
+    ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
     ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
@@ -12,10 +13,15 @@ use oms_provider_support::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{request::effective_model, tool_results::order_native_tool_results};
+use super::{
+    images::RequestImages,
+    request::{MAX_XAI_STOP_SEQUENCES, effective_model, image_placeholder_text, wire_service_tier},
+    tool_results::order_native_tool_results,
+};
 use crate::{
-    config::XaiConfig,
+    config::{XaiApiDialect, XaiConfig},
     error::{MalformedCorrelationKind, XaiError},
+    model_rules::model_supports_stop,
 };
 
 /// Map a canonical [`ToolDescriptor`] to an xAI Chat Completions function tool definition.
@@ -35,6 +41,8 @@ pub(super) fn encode_chat_completions_body(
     plan: &ProviderRequestPlan,
     contributions: &ResolvedContributions,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    mut images: RequestImages,
+    model_options: Option<&ModelRequestOptions>,
 ) -> Result<Value, XaiError> {
     let mut wire_messages: Vec<Value> = Vec::new();
 
@@ -59,23 +67,25 @@ pub(super) fn encode_chat_completions_body(
         .unwrap_or((&plan.messages, &[]));
     encode_chat_message_slice(
         earlier,
+        0,
         config.strip_thinking_history,
         call_id_by_logical,
+        &mut images,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
     encode_chat_message_slice(
         current,
+        earlier.len(),
         config.strip_thinking_history,
         call_id_by_logical,
+        &mut images,
         &mut wire_messages,
     )?;
 
+    let model = effective_model(config, plan);
     let mut body = Map::new();
-    body.insert(
-        "model".to_owned(),
-        Value::String(effective_model(config, plan).to_owned()),
-    );
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
     body.insert("messages".to_owned(), Value::Array(wire_messages));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
 
@@ -86,9 +96,60 @@ pub(super) fn encode_chat_completions_body(
         );
     }
 
-    if let Some(max_tokens) = config.max_output_tokens {
+    let sampling = model_options.and_then(|opts| opts.sampling.as_ref());
+
+    let effective_max_tokens = sampling
+        .and_then(SamplingParams::max_output_tokens)
+        .or(config.max_output_tokens);
+    if let Some(max_tokens) = effective_max_tokens {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
     }
+
+    if let Some(sampling) = sampling {
+        if sampling.top_k().is_some() {
+            return Err(XaiError::UnsupportedSampling {
+                parameter: "top_k",
+                model: model.to_owned(),
+                dialect: XaiApiDialect::ChatCompletions,
+                reason: "xAI Chat Completions API does not accept `top_k`".to_owned(),
+            });
+        }
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        let stop_sequences = sampling.stop_sequences();
+        if !stop_sequences.is_empty() {
+            if !model_supports_stop(model) {
+                return Err(XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model: model.to_owned(),
+                    dialect: XaiApiDialect::ChatCompletions,
+                    reason: "xAI reasoning models do not support `stop` sequences".to_owned(),
+                });
+            }
+            if stop_sequences.len() > MAX_XAI_STOP_SEQUENCES {
+                return Err(XaiError::UnsupportedSampling {
+                    parameter: "stop",
+                    model: model.to_owned(),
+                    dialect: XaiApiDialect::ChatCompletions,
+                    reason: format!(
+                        "xAI Chat Completions accepts at most {MAX_XAI_STOP_SEQUENCES} stop sequences, got {}",
+                        stop_sequences.len()
+                    ),
+                });
+            }
+            body.insert("stop".to_owned(), json!(stop_sequences));
+        }
+    }
+
+    if let Some(tier) = model_options.and_then(|opts| wire_service_tier(opts.service_tier)) {
+        body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+    }
+    // `CacheRetention` is validated on `ModelRequestOptions`; xAI manages prompt caching
+    // automatically via prefix matching and `x-grok-conv-id` (strictly from `cache_routing_key`).
 
     if let Some(effort) = config.reasoning_effort {
         body.insert(
@@ -112,10 +173,17 @@ pub(super) fn encode_chat_completions_body(
     Ok(Value::Object(body))
 }
 
+enum ChatContentPart {
+    Text(String),
+    Image(Value),
+}
+
 fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
+    first_message: usize,
     strip_thinking_history: bool,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    images: &mut RequestImages,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), XaiError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
@@ -130,13 +198,13 @@ fn encode_chat_message_slice(
                     "system"
                 };
 
-                let mut text_segments: Vec<String> = Vec::new();
+                let mut parts: Vec<ChatContentPart> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            text_segments.push(text.clone());
+                            parts.push(ChatContentPart::Text(text.clone()));
                         }
                         ContentBlock::Text { .. }
                         | ContentBlock::Reasoning { .. }
@@ -145,7 +213,15 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
+                            if let Some(encoded) = images.take(first_message + idx, block_idx) {
+                                parts.push(ChatContentPart::Image(
+                                    encoded.to_openai_chat_image_url_block(),
+                                ));
+                            } else {
+                                parts.push(ChatContentPart::Text(image_placeholder_text(
+                                    blob_ref, media_type,
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -153,11 +229,12 @@ fn encode_chat_message_slice(
                             label,
                         } => {
                             let display_label = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_segments
-                                .push(format!("[artifact: {display_label} ({media_type})]"));
+                            parts.push(ChatContentPart::Text(format!(
+                                "[artifact: {display_label} ({media_type})]"
+                            )));
                         }
                         ContentBlock::Redacted { reason, .. } => {
-                            text_segments.push(format!("[redacted: {reason}]"));
+                            parts.push(ChatContentPart::Text(format!("[redacted: {reason}]")));
                         }
                         ContentBlock::ToolResult(result) => {
                             inline_tool_results.push(result);
@@ -165,11 +242,39 @@ fn encode_chat_message_slice(
                     }
                 }
 
-                if !text_segments.is_empty() || inline_tool_results.is_empty() {
-                    out_messages.push(json!({
-                        "role": role_str,
-                        "content": text_segments.join("\n"),
-                    }));
+                let plain_text_segments: Option<Vec<&str>> = parts
+                    .iter()
+                    .map(|part| match part {
+                        ChatContentPart::Text(text) => Some(text.as_str()),
+                        ChatContentPart::Image(_) => None,
+                    })
+                    .collect();
+
+                match plain_text_segments {
+                    None => {
+                        let wire_parts: Vec<Value> = parts
+                            .into_iter()
+                            .map(|part| match part {
+                                ChatContentPart::Text(text) => {
+                                    json!({ "type": "text", "text": text })
+                                }
+                                ChatContentPart::Image(image_block) => image_block,
+                            })
+                            .collect();
+                        out_messages.push(json!({
+                            "role": role_str,
+                            "content": wire_parts,
+                        }));
+                    }
+                    Some(text_segments)
+                        if !text_segments.is_empty() || inline_tool_results.is_empty() =>
+                    {
+                        out_messages.push(json!({
+                            "role": role_str,
+                            "content": text_segments.join("\n"),
+                        }));
+                    }
+                    Some(_) => {}
                 }
 
                 if !inline_tool_results.is_empty() {

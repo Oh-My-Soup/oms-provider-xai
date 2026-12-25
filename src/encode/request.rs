@@ -2,14 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use oms_contracts::{ConnectionEpoch, ContentDigest, ProviderRequestPlan, ReplayCompatibilityKey};
-use oms_provider_support::{full_history_call_ids, native_call_ids, resolve_request_contributions};
+use oms_contracts::{
+    BlobRef, ConnectionEpoch, ContentDigest, ModelRequestOptions, ProviderRequestPlan,
+    ReplayCompatibilityKey, ServiceTier,
+};
+use oms_provider_support::{
+    ImagePayloadResolver, full_history_call_ids, native_call_ids, resolve_request_contributions,
+    scrub_error_label,
+};
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
 
 use super::{
     chat::encode_chat_completions_body,
     continuation::{ContinuationEval, evaluate_continuation},
+    images::RequestImages,
     responses::{ResponsesInput, encode_responses_body},
 };
 use crate::{
@@ -22,6 +29,10 @@ pub struct EncodeOptions<'a> {
     pub now_unix_ms: u64,
     pub expected_connection_epoch: Option<ConnectionEpoch>,
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
+    /// Optional resolver for multimodal [`oms_contracts::ContentBlock::ImageRef`] payloads.
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    /// Optional model request options (sampling parameters, service tier, cache retention).
+    pub model_options: Option<&'a ModelRequestOptions>,
     /// Send the full history even if the plan has a valid continuation.
     pub force_full_history_fallback: bool,
 }
@@ -32,6 +43,8 @@ impl<'a> EncodeOptions<'a> {
             now_unix_ms,
             expected_connection_epoch: None,
             contribution_resolver: None,
+            image_resolver: None,
+            model_options: None,
             force_full_history_fallback: false,
         }
     }
@@ -49,9 +62,45 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    /// Supply an [`ImagePayloadResolver`] used to resolve and base64-encode canonical
+    /// [`oms_contracts::ContentBlock::ImageRef`] blocks into native xAI wire blocks.
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
+    pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
+        self.model_options = Some(model_options);
+        self
+    }
+
     pub const fn with_force_full_history_fallback(mut self, force: bool) -> Self {
         self.force_full_history_fallback = force;
         self
+    }
+}
+
+/// Maximum number of `stop` sequences accepted by xAI Chat Completions.
+pub const MAX_XAI_STOP_SEQUENCES: usize = 4;
+
+/// Format an explicit text placeholder when an inline image cannot be encoded.
+pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
+    let clean_mime: String = scrub_error_label(media_type)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    format!("[image_ref: {clean_mime} {blob_ref}]")
+}
+
+/// Map a [`ServiceTier`] hint to xAI's native `service_tier` wire token.
+///
+/// xAI supports `"priority"` (for [`ServiceTier::Fast`] / [`ServiceTier::UltraFast`]) and
+/// standard `"default"` serving (omitted for [`ServiceTier::Default`] / [`ServiceTier::Slow`]).
+pub(super) const fn wire_service_tier(tier: ServiceTier) -> Option<&'static str> {
+    match tier {
+        ServiceTier::Fast | ServiceTier::UltraFast => Some("priority"),
+        ServiceTier::Default | ServiceTier::Slow => None,
     }
 }
 
@@ -240,6 +289,9 @@ pub fn encode_xai_request_with_options(
 ) -> Result<EncodedXaiRequest, XaiError> {
     config.validate()?;
     validate_authorization_domain(config, plan)?;
+    if let Some(model_options) = options.model_options {
+        model_options.validate()?;
+    }
 
     let endpoint_url = config.resolved_endpoint_url()?;
     let compatibility_key = config
@@ -296,10 +348,16 @@ pub fn encode_xai_request_with_options(
         delivered_injection_ids,
     )?;
 
+    let images = RequestImages::resolve(&plan.messages, delta_start, options.image_resolver)?;
     let body = match config.dialect {
-        XaiApiDialect::ChatCompletions => {
-            encode_chat_completions_body(config, plan, &contributions, &call_id_by_logical)?
-        }
+        XaiApiDialect::ChatCompletions => encode_chat_completions_body(
+            config,
+            plan,
+            &contributions,
+            &call_id_by_logical,
+            images,
+            options.model_options,
+        )?,
         XaiApiDialect::Responses => encode_responses_body(
             config,
             plan,
@@ -307,8 +365,10 @@ pub fn encode_xai_request_with_options(
                 previous_response_id,
                 delta_start,
                 contributions: &contributions,
+                model_options: options.model_options,
             },
             &call_id_by_logical,
+            images,
         )?,
     };
 

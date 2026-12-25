@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
+    BlobRef, ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
     ReplayPayloadStore,
     call_correlation::{NativeCall, NativeCallIdFault, check_native_call_ids},
-    scrub_error_label, store_verified_payload,
+    scrub_error_label,
 };
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
@@ -25,14 +25,45 @@ use crate::{
     error::{MalformedCorrelationKind, XaiError},
 };
 
-pub(super) async fn finalize_xai_turn(
+/// Completed turn whose terminal events and replay blob are staged until committed.
+///
+/// Discarding a benign empty completion before calling [`Self::commit`] guarantees zero
+/// duplicate downstream events and zero orphan entries in [`ReplayPayloadStore`] (`R9`, `R13`).
+pub(crate) struct StagedTurnOutcome {
+    pub(crate) outcome: XaiTurnOutcome,
+    pending_replay_blob: Option<(BlobRef, Vec<u8>)>,
+    staged_events: Vec<ProviderEvent>,
+    terminal_events: Vec<ProviderEvent>,
+}
+
+impl StagedTurnOutcome {
+    /// Persist any staged replay payload and emit all staged and terminal events in order.
+    pub(crate) async fn commit(
+        self,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+        replay_store: Option<&dyn ReplayPayloadStore>,
+    ) -> Result<XaiTurnOutcome, XaiError> {
+        if let (Some((blob_ref, bytes)), Some(store)) = (self.pending_replay_blob, replay_store) {
+            store.store_bytes(blob_ref, bytes);
+        }
+        for event in self.staged_events {
+            send_event(event_tx, event).await?;
+        }
+        for event in self.terminal_events {
+            send_event(event_tx, event).await?;
+        }
+        Ok(self.outcome)
+    }
+}
+
+pub(super) fn finalize_xai_turn_staged(
     mut acc: XaiStreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<XaiTurnOutcome, XaiError> {
+    staged_events: Vec<ProviderEvent>,
+) -> Result<StagedTurnOutcome, XaiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
+    let mut terminal_events = Vec::new();
 
     // A turn that ended in refusal or `content_filter` is isolated: it proposes no tool
     // calls and returns no content, replay attachments or continuation.
@@ -56,17 +87,13 @@ pub(super) async fn finalize_xai_turn(
             };
             (Some("refusal".to_owned()), msg)
         };
-        send_event(
-            event_tx,
-            ProviderEvent::RefusalDiagnostic {
-                message,
-                provider_code,
-            },
-        )
-        .await?;
+        terminal_events.push(ProviderEvent::RefusalDiagnostic {
+            message,
+            provider_code,
+        });
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            terminal_events.push(ProviderEvent::UsageUpdate(usage));
         }
 
         let finish_reason = if is_content_filter {
@@ -84,11 +111,17 @@ pub(super) async fn finalize_xai_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
-        return Ok(XaiTurnOutcome {
-            turn,
-            citations: acc.citations,
-            replay_payload: None,
+        terminal_events.push(ProviderEvent::Completed(turn.clone()));
+        return Ok(StagedTurnOutcome {
+            outcome: XaiTurnOutcome {
+                turn,
+                citations: acc.citations,
+                discarded_empty_usage: None,
+                replay_payload: None,
+            },
+            pending_replay_blob: None,
+            staged_events,
+            terminal_events,
         });
     }
 
@@ -107,7 +140,7 @@ pub(super) async fn finalize_xai_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            terminal_events.push(ProviderEvent::UsageUpdate(usage));
         }
 
         let turn = ProviderTurnResult {
@@ -119,11 +152,17 @@ pub(super) async fn finalize_xai_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
-        return Ok(XaiTurnOutcome {
-            turn,
-            citations: acc.citations,
-            replay_payload: None,
+        terminal_events.push(ProviderEvent::Completed(turn.clone()));
+        return Ok(StagedTurnOutcome {
+            outcome: XaiTurnOutcome {
+                turn,
+                citations: acc.citations,
+                discarded_empty_usage: None,
+                replay_payload: None,
+            },
+            pending_replay_blob: None,
+            staged_events,
+            terminal_events,
         });
     }
 
@@ -211,28 +250,31 @@ pub(super) async fn finalize_xai_turn(
     }
 
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        terminal_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        terminal_events.push(ProviderEvent::UsageUpdate(usage));
     }
 
     let citations = acc.citations;
-    let (replay_attachments, replay_payload) = build_replay_attachments(
+    let built_replay = build_replay_attachments(
         ctx,
         acc.response_id.as_deref(),
         &acc.reasoning_buf,
         &citations,
         &tool_calls,
-        replay_store,
     )?;
+    let (replay_attachments, replay_payload, pending_replay_blob) = match built_replay {
+        Some(built) => (
+            vec![built.attachment],
+            Some(built.payload),
+            Some((built.blob_ref, built.bytes)),
+        ),
+        None => (Vec::new(), None, None),
+    };
     for att in &replay_attachments {
-        send_event(
-            event_tx,
-            ProviderEvent::ReplayAttachmentProduced(att.clone()),
-        )
-        .await?;
+        terminal_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
     }
 
     // Mint ephemeral Continuation for Responses dialect turns.
@@ -253,7 +295,7 @@ pub(super) async fn finalize_xai_turn(
     };
 
     if let Some(ref cont) = continuation {
-        send_event(event_tx, ProviderEvent::ContinuationUpdated(cont.clone())).await?;
+        terminal_events.push(ProviderEvent::ContinuationUpdated(cont.clone()));
     }
 
     let finish_reason =
@@ -269,12 +311,18 @@ pub(super) async fn finalize_xai_turn(
         continuation,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(turn.clone())).await?;
+    terminal_events.push(ProviderEvent::Completed(turn.clone()));
 
-    Ok(XaiTurnOutcome {
-        turn,
-        citations,
-        replay_payload,
+    Ok(StagedTurnOutcome {
+        outcome: XaiTurnOutcome {
+            turn,
+            citations,
+            discarded_empty_usage: None,
+            replay_payload,
+        },
+        pending_replay_blob,
+        staged_events,
+        terminal_events,
     })
 }
 
@@ -355,14 +403,21 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
     })
 }
 
+/// Coupled replay attachment, structured payload, and verified blob bytes (`CS-83`).
+struct BuiltReplayPayload {
+    attachment: ReplayAttachment,
+    payload: XaiReplayPayload,
+    blob_ref: BlobRef,
+    bytes: Vec<u8>,
+}
+
 fn build_replay_attachments(
     ctx: &ParseContext,
     response_id: Option<&str>,
     reasoning_text: &str,
     citations: &[String],
     tool_calls: &[ToolCallSpec],
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<(Vec<ReplayAttachment>, Option<XaiReplayPayload>), XaiError> {
+) -> Result<Option<BuiltReplayPayload>, XaiError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
         .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
@@ -389,7 +444,7 @@ fn build_replay_attachments(
         !correlations.is_empty() || !citations.is_empty() || has_reasoning || response_id.is_some();
 
     if !should_emit {
-        return Ok((Vec::new(), None));
+        return Ok(None);
     }
 
     let payload = XaiReplayPayload {
@@ -406,7 +461,7 @@ fn build_replay_attachments(
     };
 
     let bytes = serde_json::to_vec(&payload).map_err(|error| XaiError::Json(error.to_string()))?;
-    let payload_ref = store_verified_payload(replay_store, bytes)?;
+    let payload_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
 
     let scope = if citations.is_empty() {
         format!("turn:{}:xai_correlation_metadata", ctx.turn_id.as_u64())
@@ -424,11 +479,16 @@ fn build_replay_attachments(
         covered_entries: ctx.covered_entries.clone(),
         base_projection_digest: ctx.base_projection_digest.clone(),
         compatibility_key: ctx.compatibility_key.clone(),
-        payload_ref,
+        payload_ref: payload_ref.clone(),
         replay_mode: ReplayMode::CorrelationMetadata,
     };
 
-    Ok((vec![attachment], Some(payload)))
+    Ok(Some(BuiltReplayPayload {
+        attachment,
+        payload,
+        blob_ref: payload_ref,
+        bytes,
+    }))
 }
 
 /// Non-normal termination reasons that must never propose tool calls, produce replay

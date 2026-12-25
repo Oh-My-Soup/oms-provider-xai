@@ -6,14 +6,14 @@ use std::{
 };
 
 use oms_contracts::{LogicalCallId, ProviderEvent, TokenUsage};
-use oms_provider_support::{ReplayPayloadStore, SseDecoder, SseFrame, ThinkingCallback};
+use oms_provider_support::{EventGate, SseDecoder, SseFrame, ThinkingCallback, TurnAckTracker};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{
     ParseContext, XaiTurnOutcome,
     chat::{ingest_chat_chunk, process_chat_sse_frame},
-    finish::finalize_xai_turn,
+    finish::{StagedTurnOutcome, finalize_xai_turn_staged},
     responses::{ingest_responses_object, process_responses_sse_frame},
 };
 use crate::{
@@ -177,7 +177,7 @@ where
     I: IntoIterator<Item = &'a [u8]>,
 {
     let mut decoder = SseDecoder::new();
-    let mut parser = XaiFrameParser::new(ctx, id_alloc, event_tx, thinking_cb, None);
+    let mut parser = XaiFrameParser::new(ctx, id_alloc, event_tx, thinking_cb);
 
     for chunk in chunks {
         decoder.push(chunk);
@@ -196,13 +196,13 @@ where
     parser.finish().await
 }
 
-/// Parser of the frames of one reply. Each frame sends its events at once.
+/// Parser of the frames of one reply. Each frame forwards or stages events via [`EventGate`].
 pub(crate) struct XaiFrameParser<'a> {
     ctx: &'a ParseContext,
     id_alloc: &'a LogicalCallIdAllocator,
     event_tx: &'a mpsc::Sender<ProviderEvent>,
+    gate: EventGate<'a>,
     thinking_cb: Option<&'a ThinkingCallback>,
-    replay_store: Option<&'a dyn ReplayPayloadStore>,
     acc: XaiStreamAccumulator,
     is_done: bool,
 }
@@ -213,17 +213,42 @@ impl<'a> XaiFrameParser<'a> {
         id_alloc: &'a LogicalCallIdAllocator,
         event_tx: &'a mpsc::Sender<ProviderEvent>,
         thinking_cb: Option<&'a ThinkingCallback>,
-        replay_store: Option<&'a dyn ReplayPayloadStore>,
     ) -> Self {
         Self {
             ctx,
             id_alloc,
             event_tx,
+            gate: EventGate::passthrough(event_tx),
             thinking_cb,
-            replay_store,
             acc: XaiStreamAccumulator::default(),
             is_done: false,
         }
+    }
+
+    /// Construct a retry-aware frame parser backed by [`EventGate::pre_delta_with_ack`] so the
+    /// first `RequestAcknowledged` of a turn is delivered immediately while subsequent retry
+    /// attempts suppress duplicate acknowledgements (`CS-85`).
+    pub(crate) fn new_retry_aware(
+        ctx: &'a ParseContext,
+        id_alloc: &'a LogicalCallIdAllocator,
+        event_tx: &'a mpsc::Sender<ProviderEvent>,
+        ack_tracker: TurnAckTracker,
+        thinking_cb: Option<&'a ThinkingCallback>,
+    ) -> Self {
+        Self {
+            ctx,
+            id_alloc,
+            event_tx,
+            gate: EventGate::pre_delta_with_ack(event_tx, ack_tracker),
+            thinking_cb,
+            acc: XaiStreamAccumulator::default(),
+            is_done: false,
+        }
+    }
+
+    /// Returns `true` once any observable assistant delta has been emitted downstream (`R9`, `R13`).
+    pub(crate) const fn emitted_any_delta(&self) -> bool {
+        self.gate.emitted_any_delta()
     }
 
     /// Read the next frame. Returns `true` when the reply is complete.
@@ -233,15 +258,16 @@ impl<'a> XaiFrameParser<'a> {
             &mut self.acc,
             self.ctx,
             self.id_alloc,
-            self.event_tx,
+            &mut self.gate,
             self.thinking_cb,
         )
         .await?;
         Ok(self.is_done)
     }
 
-    /// End the reply and return the turn.
-    pub(crate) async fn finish(self) -> Result<XaiTurnOutcome, XaiError> {
+    /// Finalize the reply into a [`StagedTurnOutcome`] without yet publishing terminal events
+    /// or persisting replay attachments.
+    pub(crate) fn finish_staged(self) -> Result<StagedTurnOutcome, XaiError> {
         if !self.acc.seen_any_frame {
             return Err(XaiError::MalformedResponse(
                 "xAI SSE stream contained zero data frames".to_owned(),
@@ -252,7 +278,15 @@ impl<'a> XaiFrameParser<'a> {
                 "xAI SSE stream ended before the reply was complete".to_owned(),
             ));
         }
-        finalize_xai_turn(self.acc, self.ctx, self.event_tx, self.replay_store).await
+        let (_emitted, staged_events) = self.gate.into_staged();
+        finalize_xai_turn_staged(self.acc, self.ctx, staged_events)
+    }
+
+    /// End the reply, commit terminal events + replay attachments, and return the turn.
+    pub(crate) async fn finish(self) -> Result<XaiTurnOutcome, XaiError> {
+        let event_tx = self.event_tx;
+        let staged = self.finish_staged()?;
+        staged.commit(event_tx, None).await
     }
 }
 
@@ -275,18 +309,35 @@ pub async fn parse_xai_body(
     event_tx: &mpsc::Sender<ProviderEvent>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<XaiTurnOutcome, XaiError> {
-    parse_xai_body_with_store(json_bytes, ctx, id_alloc, event_tx, thinking_cb, None).await
+    let mut gate = EventGate::passthrough(event_tx);
+    let acc = parse_xai_body_with_gate(json_bytes, ctx, id_alloc, &mut gate, thinking_cb).await?;
+    let (_emitted, staged_events) = gate.into_staged();
+    let staged = finalize_xai_turn_staged(acc, ctx, staged_events)?;
+    staged.commit(event_tx, None).await
 }
 
-/// Like [`parse_xai_body`], and keep the replay payload in `replay_store`.
-pub(crate) async fn parse_xai_body_with_store(
+/// Parse a non-streaming xAI JSON response into a [`StagedTurnOutcome`] through `gate` so the
+/// caller can inspect [`EventGate::emitted_any_delta`] and stage terminal events cleanly (`CS-85`).
+pub(crate) async fn parse_xai_body_staged(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    mut gate: EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<XaiTurnOutcome, XaiError> {
+) -> Result<(StagedTurnOutcome, bool), XaiError> {
+    let acc = parse_xai_body_with_gate(json_bytes, ctx, id_alloc, &mut gate, thinking_cb).await?;
+    let (emitted, staged_events) = gate.into_staged();
+    let staged = finalize_xai_turn_staged(acc, ctx, staged_events)?;
+    Ok((staged, emitted))
+}
+
+async fn parse_xai_body_with_gate(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    gate: &mut EventGate<'_>,
+    thinking_cb: Option<&ThinkingCallback>,
+) -> Result<XaiStreamAccumulator, XaiError> {
     let payload: Value = serde_json::from_slice(json_bytes).map_err(|error| {
         XaiError::MalformedResponse(format!("invalid xAI JSON response body: {error}"))
     })?;
@@ -309,15 +360,14 @@ pub(crate) async fn parse_xai_body_with_store(
 
     match ctx.dialect {
         XaiApiDialect::ChatCompletions => {
-            ingest_chat_chunk(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb).await?;
+            ingest_chat_chunk(&payload, &mut acc, ctx, id_alloc, gate, thinking_cb).await?;
         }
         XaiApiDialect::Responses => {
-            ingest_responses_object(&payload, &mut acc, ctx, id_alloc, event_tx, thinking_cb)
-                .await?;
+            ingest_responses_object(&payload, &mut acc, ctx, id_alloc, gate, thinking_cb).await?;
         }
     }
 
-    finalize_xai_turn(acc, ctx, event_tx, replay_store).await
+    Ok(acc)
 }
 
 /// Handle one SSE frame of the dialect in `ctx`. Returns `true` when it ends the stream.
@@ -326,15 +376,15 @@ async fn process_sse_frame(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<bool, XaiError> {
     match ctx.dialect {
         XaiApiDialect::ChatCompletions => {
-            process_chat_sse_frame(frame, acc, ctx, id_alloc, event_tx, thinking_cb).await
+            process_chat_sse_frame(frame, acc, ctx, id_alloc, gate, thinking_cb).await
         }
         XaiApiDialect::Responses => {
-            process_responses_sse_frame(frame, acc, ctx, id_alloc, event_tx, thinking_cb).await
+            process_responses_sse_frame(frame, acc, ctx, id_alloc, gate, thinking_cb).await
         }
     }
 }
@@ -348,7 +398,7 @@ pub(super) fn wire_index(value: u64) -> Result<usize, XaiError> {
 pub(super) async fn emit_thinking_delta(
     acc: &mut XaiStreamAccumulator,
     delta: &str,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
     thinking_cb: Option<&ThinkingCallback>,
 ) -> Result<(), XaiError> {
     if delta.is_empty() {
@@ -358,29 +408,24 @@ pub(super) async fn emit_thinking_delta(
     if let Some(cb) = thinking_cb {
         cb(delta);
     }
-    send_event(
-        event_tx,
-        ProviderEvent::ReasoningDelta {
-            delta: delta.to_owned(),
-        },
-    )
-    .await
+    gate.send(ProviderEvent::ReasoningDelta {
+        delta: delta.to_owned(),
+    })
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn ensure_acknowledged(
     acc: &mut XaiStreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    gate: &mut EventGate<'_>,
 ) -> Result<(), XaiError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        send_event(
-            event_tx,
-            ProviderEvent::RequestAcknowledged {
-                response_id: acc.response_id.clone(),
-                acknowledged_at_unix_ms: ctx.now_unix_ms,
-            },
-        )
+        gate.send(ProviderEvent::RequestAcknowledged {
+            response_id: acc.response_id.clone(),
+            acknowledged_at_unix_ms: ctx.now_unix_ms,
+        })
         .await?;
     }
     Ok(())

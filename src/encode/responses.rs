@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
-    ProviderRequestPlan, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+    CanonicalMessage, ContentBlock, ExecutionOwner, LogicalCallId, MessageRole,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, SamplingParams, ToolCallSpec,
+    ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
     ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
@@ -12,9 +13,13 @@ use oms_provider_support::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{request::effective_model, tool_results::order_native_tool_results};
+use super::{
+    images::RequestImages,
+    request::{effective_model, image_placeholder_text, wire_service_tier},
+    tool_results::order_native_tool_results,
+};
 use crate::{
-    config::XaiConfig,
+    config::{XaiApiDialect, XaiConfig},
     error::{MalformedCorrelationKind, XaiError},
 };
 
@@ -35,6 +40,7 @@ pub(super) struct ResponsesInput<'a> {
     /// Index of the first message to send.
     pub(super) delta_start: usize,
     pub(super) contributions: &'a ResolvedContributions,
+    pub(super) model_options: Option<&'a ModelRequestOptions>,
 }
 
 pub(super) fn encode_responses_body(
@@ -42,6 +48,7 @@ pub(super) fn encode_responses_body(
     plan: &ProviderRequestPlan,
     input: &ResponsesInput<'_>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    mut images: RequestImages,
 ) -> Result<Value, XaiError> {
     // xAI treats `developer` as `system`, so memory has the `user` role. Turn-local memory goes
     // after the earlier exchanges, next to the user message of the turn.
@@ -68,23 +75,25 @@ pub(super) fn encode_responses_body(
         .unwrap_or((new, &[]));
     encode_responses_message_slice(
         earlier,
+        known.len(),
         call_id_by_logical,
+        &mut images,
         last_call_order(known),
         &mut input_items,
     )?;
     input_items.extend(input.contributions.turn_local.iter().map(user_message));
     encode_responses_message_slice(
         current,
+        known.len() + earlier.len(),
         call_id_by_logical,
+        &mut images,
         last_call_order(earlier),
         &mut input_items,
     )?;
 
+    let model = effective_model(config, plan);
     let mut body = Map::new();
-    body.insert(
-        "model".to_owned(),
-        Value::String(effective_model(config, plan).to_owned()),
-    );
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
     body.insert("input".to_owned(), Value::Array(input_items));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
 
@@ -102,8 +111,40 @@ pub(super) fn encode_responses_body(
         body.insert("instructions".to_owned(), Value::String(instr));
     }
 
-    if let Some(max_tokens) = config.max_output_tokens {
+    let sampling = input.model_options.and_then(|opts| opts.sampling.as_ref());
+
+    let effective_max_tokens = sampling
+        .and_then(SamplingParams::max_output_tokens)
+        .or(config.max_output_tokens);
+    if let Some(max_tokens) = effective_max_tokens {
         body.insert("max_output_tokens".to_owned(), json!(max_tokens));
+    }
+
+    if let Some(sampling) = sampling {
+        if let Some(temperature) = sampling.temperature() {
+            body.insert("temperature".to_owned(), json!(temperature));
+        }
+        if let Some(top_p) = sampling.top_p() {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = sampling.top_k() {
+            body.insert("top_k".to_owned(), json!(top_k));
+        }
+        if !sampling.stop_sequences().is_empty() {
+            return Err(XaiError::UnsupportedSampling {
+                parameter: "stop",
+                model: model.to_owned(),
+                dialect: XaiApiDialect::Responses,
+                reason: "xAI Responses API does not support `stop` sequences".to_owned(),
+            });
+        }
+    }
+
+    if let Some(tier) = input
+        .model_options
+        .and_then(|opts| wire_service_tier(opts.service_tier))
+    {
+        body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
     }
 
     if let Some(effort) = config.reasoning_effort {
@@ -139,7 +180,9 @@ fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<
 
 fn encode_responses_message_slice(
     messages: &[CanonicalMessage],
+    first_message: usize,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    images: &mut RequestImages,
     mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_items: &mut Vec<Value>,
 ) -> Result<(), XaiError> {
@@ -158,7 +201,7 @@ fn encode_responses_message_slice(
                 let mut content_parts: Vec<Value> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             content_parts.push(json!({ "type": "input_text", "text": text }));
@@ -170,10 +213,14 @@ fn encode_responses_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            content_parts.push(json!({
-                                "type": "input_text",
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            }));
+                            if let Some(encoded) = images.take(first_message + idx, block_idx) {
+                                content_parts.push(encoded.to_openai_responses_input_image_block());
+                            } else {
+                                content_parts.push(json!({
+                                    "type": "input_text",
+                                    "text": image_placeholder_text(blob_ref, media_type),
+                                }));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
