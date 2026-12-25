@@ -2265,3 +2265,69 @@ async fn cancelled_or_failed_responses_turn_suppresses_tool_calls_and_continuati
         std::slice::from_ref(&text_block),
     );
 }
+
+#[tokio::test]
+async fn end_turn_on_a_chat_chunk_is_not_a_finish_reason() {
+    let chunk = json!({
+        "id": "chatcmpl-1",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "content": "Partial",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "run_shell", "arguments": "{\"cmd\":\"ls\"}"}
+                }]
+            },
+            "finish_reason": "end_turn"
+        }]
+    });
+
+    let (result, events) =
+        parse_frames(XaiApiDialect::ChatCompletions, std::slice::from_ref(&chunk)).await;
+    let outcome = result.expect("a reply closed by [DONE] is complete");
+    assert_eq!(outcome.turn.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(outcome.turn.tool_calls.len(), 1);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_)))
+    );
+
+    // The chunk is not the last one, so a stream that stops after it was cut off.
+    let cut_off = format!("data: {chunk}\n\n");
+    let (result, events) = parse_raw_sse(XaiApiDialect::ChatCompletions, &cut_off).await;
+    assert!(
+        matches!(result, Err(XaiError::MalformedResponse(_))),
+        "{result:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
+}
+
+#[tokio::test]
+async fn documented_responses_limits_end_the_turn_with_length() {
+    for reason in ["max_output_tokens", "max_prompt_tokens", "max_time_limit"] {
+        let body = json!({
+            "id": "resp_limit",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [{
+                "id": "msg_1",
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Partial"}]
+            }]
+        });
+        let (result, _events) = parse_json(XaiApiDialect::Responses, &body).await;
+        let outcome = result.expect("a reply cut off by a limit completes");
+        assert_eq!(
+            outcome.turn.finish_reason,
+            ProviderFinishReason::Length,
+            "{reason}"
+        );
+        assert!(outcome.turn.continuation.is_some(), "{reason}");
+    }
+}

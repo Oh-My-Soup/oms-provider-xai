@@ -130,7 +130,14 @@ impl XaiStreamAccumulator {
         } else if matches!(status, Some(other) if other != "completed" && other != "incomplete")
             || matches!(
                 reason,
-                Some(other) if !matches!(other, "max_output_tokens" | "length" | "max_tokens")
+                Some(other) if !matches!(
+                    other,
+                    "max_output_tokens"
+                        | "max_prompt_tokens"
+                        | "max_time_limit"
+                        | "length"
+                        | "max_tokens"
+                )
             )
         {
             self.finish_reason_raw = Some("error".to_owned());
