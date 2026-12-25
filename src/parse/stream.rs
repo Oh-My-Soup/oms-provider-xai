@@ -102,15 +102,46 @@ impl XaiStreamAccumulator {
         }
     }
 
-    /// Map an incomplete Responses object to the Chat Completions finish reason names.
-    pub(super) fn ingest_incomplete_reason(&mut self, response: &Value, is_incomplete_event: bool) {
-        let status = response.get("status").and_then(Value::as_str);
+    /// Map a Responses object's `status` and `incomplete_details.reason` to the Chat Completions
+    /// finish reason names.
+    pub(super) fn ingest_responses_status(
+        &mut self,
+        response: &Value,
+        is_incomplete_event: bool,
+        is_cancelled_event: bool,
+    ) {
+        let status = response
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
         let reason = response
             .pointer("/incomplete_details/reason")
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+
         if reason == Some("content_filter") || status == Some("content_filter") {
             self.finish_reason_raw = Some("content_filter".to_owned());
-        } else if is_incomplete_event || status == Some("incomplete") {
+        } else if reason == Some("refusal") || status == Some("refusal") {
+            self.finish_reason_raw = Some("refusal".to_owned());
+        } else if is_cancelled_event || status == Some("cancelled") || reason == Some("cancelled") {
+            self.finish_reason_raw = Some("cancelled".to_owned());
+        } else if matches!(status, Some(other) if other != "completed" && other != "incomplete")
+            || matches!(
+                reason,
+                Some(other) if !matches!(
+                    other,
+                    "max_output_tokens"
+                        | "max_prompt_tokens"
+                        | "max_time_limit"
+                        | "length"
+                        | "max_tokens"
+                )
+            )
+        {
+            self.finish_reason_raw = Some("error".to_owned());
+        } else if is_incomplete_event || status == Some("incomplete") || reason.is_some() {
             self.finish_reason_raw = Some("length".to_owned());
         }
     }

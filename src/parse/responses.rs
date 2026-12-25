@@ -45,7 +45,9 @@ pub(super) async fn process_responses_sse_frame(
     let event_type = payload
         .get("type")
         .and_then(Value::as_str)
-        .or(frame.event.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| frame.event.as_deref().map(str::trim))
         .unwrap_or("");
 
     if let Some(citations) = payload.get("citations") {
@@ -161,30 +163,30 @@ pub(super) async fn process_responses_sse_frame(
                 call.final_arguments = Some(args.to_owned());
             }
         }
-        "response.completed" | "response.incomplete" => {
-            acc.ingest_incomplete_reason(
-                payload.get("response").unwrap_or(&payload),
+        "response.completed" | "response.incomplete" | "response.cancelled" => {
+            let resp = payload.get("response").unwrap_or(&payload);
+            acc.ingest_responses_status(
+                resp,
                 event_type == "response.incomplete",
+                event_type == "response.cancelled",
             );
-            if let Some(resp) = payload.get("response") {
-                if let Some(id) = resp
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.trim().is_empty())
-                {
-                    acc.response_id = Some(id.to_owned());
-                }
-                ensure_acknowledged(acc, ctx, event_tx).await?;
-                if let Some(citations) = resp.get("citations") {
-                    acc.ingest_citations_value(citations);
-                }
-                if let Some(usage) = resp.get("usage").and_then(parse_chat_token_usage) {
-                    acc.usage = Some(usage);
-                }
-                if let Some(outputs) = resp.get("output").and_then(Value::as_array) {
-                    for (i, item) in outputs.iter().enumerate() {
-                        ingest_responses_item(acc, item, Some(i), id_alloc)?;
-                    }
+            if let Some(id) = resp
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+            {
+                acc.response_id = Some(id.to_owned());
+            }
+            ensure_acknowledged(acc, ctx, event_tx).await?;
+            if let Some(citations) = resp.get("citations") {
+                acc.ingest_citations_value(citations);
+            }
+            if let Some(usage) = resp.get("usage").and_then(parse_chat_token_usage) {
+                acc.usage = Some(usage);
+            }
+            if let Some(outputs) = resp.get("output").and_then(Value::as_array) {
+                for (i, item) in outputs.iter().enumerate() {
+                    ingest_responses_item(acc, item, Some(i), id_alloc)?;
                 }
             }
             return Ok(true);
@@ -220,7 +222,7 @@ pub(super) async fn ingest_responses_object(
     if let Some(usage) = payload.get("usage").and_then(parse_chat_token_usage) {
         acc.usage = Some(usage);
     }
-    acc.ingest_incomplete_reason(payload, false);
+    acc.ingest_responses_status(payload, false, false);
 
     if let Some(outputs) = payload.get("output").and_then(Value::as_array) {
         for (i, item) in outputs.iter().enumerate() {
