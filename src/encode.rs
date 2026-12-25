@@ -17,8 +17,8 @@ mod tool_results;
 
 pub use chat::encode_chat_tool_descriptor;
 pub use request::{
-    EncodeOptions, EncodedXaiRequest, FallbackReason, RequestReplayStrategy, build_xai_headers,
-    compute_projection_digest, effective_model, encode_xai_request,
-    encode_xai_request_with_options, validate_authorization_domain,
+    EncodeOptions, EncodedXaiRequest, FallbackReason, MAX_XAI_STOP_SEQUENCES,
+    RequestReplayStrategy, build_xai_headers, compute_projection_digest, effective_model,
+    encode_xai_request, encode_xai_request_with_options, validate_authorization_domain,
 };
 pub use responses::encode_responses_tool_descriptor;

@@ -55,14 +55,10 @@ impl StagedTurnOutcome {
 pub(super) fn finalize_xai_turn_staged(
     mut acc: XaiStreamAccumulator,
     ctx: &ParseContext,
-    pending_ack: Option<ProviderEvent>,
 ) -> Result<StagedTurnOutcome, XaiError> {
     let usage = acc.usage.unwrap_or_default();
     let has_usage = acc.usage.is_some();
     let mut terminal_events = Vec::new();
-    if let Some(ack) = pending_ack {
-        terminal_events.push(ack);
-    }
 
     // A turn that ended in refusal or `content_filter` is isolated: it proposes no tool
     // calls and returns no content, replay attachments or continuation.
@@ -253,13 +249,21 @@ pub(super) fn finalize_xai_turn_staged(
     }
 
     let citations = acc.citations;
-    let (replay_attachments, replay_payload, pending_replay_blob) = build_replay_attachments(
+    let built_replay = build_replay_attachments(
         ctx,
         acc.response_id.as_deref(),
         &acc.reasoning_buf,
         &citations,
         &tool_calls,
     )?;
+    let (replay_attachments, replay_payload, pending_replay_blob) = match built_replay {
+        Some(built) => (
+            vec![built.attachment],
+            Some(built.payload),
+            Some((built.blob_ref, built.bytes)),
+        ),
+        None => (Vec::new(), None, None),
+    };
     for att in &replay_attachments {
         terminal_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
     }
@@ -388,11 +392,13 @@ fn validate_tool_call_batch(tool_calls: &BTreeMap<usize, PendingToolCall>) -> Re
     })
 }
 
-type BuiltReplayAttachments = (
-    Vec<ReplayAttachment>,
-    Option<XaiReplayPayload>,
-    Option<(BlobRef, Vec<u8>)>,
-);
+/// Coupled replay attachment, structured payload, and verified blob bytes (`CS-83`).
+struct BuiltReplayPayload {
+    attachment: ReplayAttachment,
+    payload: XaiReplayPayload,
+    blob_ref: BlobRef,
+    bytes: Vec<u8>,
+}
 
 fn build_replay_attachments(
     ctx: &ParseContext,
@@ -400,7 +406,7 @@ fn build_replay_attachments(
     reasoning_text: &str,
     citations: &[String],
     tool_calls: &[ToolCallSpec],
-) -> Result<BuiltReplayAttachments, XaiError> {
+) -> Result<Option<BuiltReplayPayload>, XaiError> {
     let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
     let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
         .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
@@ -427,7 +433,7 @@ fn build_replay_attachments(
         !correlations.is_empty() || !citations.is_empty() || has_reasoning || response_id.is_some();
 
     if !should_emit {
-        return Ok((Vec::new(), None, None));
+        return Ok(None);
     }
 
     let payload = XaiReplayPayload {
@@ -466,7 +472,12 @@ fn build_replay_attachments(
         replay_mode: ReplayMode::CorrelationMetadata,
     };
 
-    Ok((vec![attachment], Some(payload), Some((payload_ref, bytes))))
+    Ok(Some(BuiltReplayPayload {
+        attachment,
+        payload,
+        blob_ref: payload_ref,
+        bytes,
+    }))
 }
 
 /// Non-normal termination reasons that must never propose tool calls, produce replay

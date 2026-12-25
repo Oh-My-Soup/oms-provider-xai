@@ -26,10 +26,11 @@
 //! - **Pre-Delta Transient & Empty-Completion Retries (`R9`, `R13`)**: Retries transient HTTP
 //!   statuses (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`) honoring `Retry-After` headers
 //!   and benign empty completions strictly before any assistant delta is emitted downstream.
-//! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves and base64-encodes allowlisted
-//!   raster images fail-closed into `image_url` (Chat Completions) / `input_image` (Responses)
-//!   wire blocks.
-//! - **Wave 0 `ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
+//! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves and base64-encodes supported
+//!   raster images (`image/png`, `image/jpeg`, `image/webp`) into `image_url` (Chat Completions) /
+//!   `input_image` (Responses) wire blocks when an [`ImagePayloadResolver`] is configured, falling
+//!   back to `[image_ref: ...]` placeholder text otherwise.
+//! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping supported `SamplingParams` and `ServiceTier` onto wire requests while keeping
 //!   `stream_turn` 100% backwards-compatible.
 //! - **Error Text**: Upstream error text is scrubbed of credential patterns and size limited.
@@ -56,13 +57,13 @@ pub use config::{
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedXaiRequest, FallbackReason,
     ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
-    InMemoryContributionResolver, InMemoryImagePayloadResolver, RequestReplayStrategy,
-    build_xai_headers, compute_projection_digest, effective_model, encode_chat_tool_descriptor,
-    encode_responses_tool_descriptor, encode_tool_outcome, encode_xai_request,
-    encode_xai_request_with_options, validate_authorization_domain,
+    InMemoryContributionResolver, InMemoryImagePayloadResolver, MAX_XAI_STOP_SEQUENCES,
+    RequestReplayStrategy, build_xai_headers, compute_projection_digest, effective_model,
+    encode_chat_tool_descriptor, encode_responses_tool_descriptor, encode_tool_outcome,
+    encode_xai_request, encode_xai_request_with_options, validate_authorization_domain,
 };
 pub use error::{MalformedCorrelationKind, XaiError};
-pub use model_rules::{ModelCapabilities, model_family};
+pub use model_rules::{ModelCapabilities, model_family, model_supports_stop};
 pub use oms_contracts::ProviderEvent as ProviderStreamEvent;
 pub use oms_sdk::Provider as ModelProvider;
 pub use parse::{

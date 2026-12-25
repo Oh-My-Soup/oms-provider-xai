@@ -1,12 +1,14 @@
-//! Wave 1A parity regression tests for `oms-provider-xai`:
+//! Regression tests for `oms-provider-xai`:
 //! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
 //!   with `Retry-After` / `retry-after-ms` and `R9`/`R13` post-delta non-retry guarantees
+//! - Non-retry of `TimedOut` and `ConnectionLost` (RFC-0001 §2.2 unknown-outcome safety)
+//! - Immediate `RequestAcknowledged` delivery on `response.created` / first chunk
 //! - Safe empty-completion retry via `evaluate_empty_completion_retry` without duplicate events
 //!   or orphan replay store writes
-//! - Native multimodal `ImageRef` wire encoding (`image_url` / `input_image`) and fail-closed
-//!   MIME, size, empty, missing, and SHA-256 digest validation
-//! - Wave 0 `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`) via
-//!   `Provider::stream_turn_with_options` against live mock HTTP/1.1 servers.
+//! - Native multimodal `ImageRef` wire encoding (`image_url` / `input_image`), placeholder
+//!   fallback when no resolver is configured, and fail-closed MIME/size/empty/digest validation
+//! - `ModelRequestOptions` (`SamplingParams`, `ServiceTier`, `CacheRetention`, `stop` validation)
+//!   via `Provider::stream_turn_with_options` against live mock HTTP/1.1 servers.
 
 #![forbid(unsafe_code)]
 
@@ -24,15 +26,14 @@ use oms_contracts::{
     AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
     ContentBlock, ContentDigest, HttpBrokerRequest, HttpBrokerResponse, MessageRole,
     ModelRequestOptions, PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams,
-    SecretHandleId, ServiceTier, SessionId, TurnId,
+    ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan, RedirectPolicy, RunId,
+    SamplingParams, SecretHandleId, ServiceTier, SessionId, TurnId,
 };
 use oms_provider_support::{InMemoryReplayPayloadStore, MAX_INLINE_IMAGE_BYTES, encode_base64};
 use oms_provider_xai::{
-    CancelSignal, EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup,
-    ImagePayloadResolver, InMemoryImagePayloadResolver, ModelProvider, RetryPolicy,
-    XAI_CONVERSATION_HEADER, XaiApiDialect, XaiConfig, XaiError, XaiProvider, XaiRegion,
-    encode_xai_request_with_options,
+    EncodeOptions, FixedClock, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, ModelProvider, RetryPolicy, XAI_CONVERSATION_HEADER,
+    XaiApiDialect, XaiConfig, XaiError, XaiProvider, XaiRegion, encode_xai_request_with_options,
 };
 use oms_sdk::{HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
@@ -43,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Notify, mpsc},
 };
 use url::Url;
 
@@ -176,7 +177,8 @@ fn build_scoped_broker(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(
             BrokerSecretEntry::new(handle.clone(), secret_literal, vec![origin], allowed_paths)
@@ -220,8 +222,8 @@ fn make_plan(
         cache_routing_key: cache_key
             .map(|key| PromptCacheRoutingKey::new(key).expect("valid routing key")),
         prefix_fingerprint: None,
-        authorization_domain: AuthorizationDomain::new("domain-wave1").expect("valid domain"),
-        plan_digest: ContentDigest::sha256_of(format!("wave1-plan-{turn_id}").as_bytes()),
+        authorization_domain: AuthorizationDomain::new("domain-xai-retry").expect("valid domain"),
+        plan_digest: ContentDigest::sha256_of(format!("xai-plan-{turn_id}").as_bytes()),
     }
 }
 
@@ -858,6 +860,7 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
     );
     assert!(replay_store.contains(&outcome.turn.replay_attachments[0].payload_ref));
 
+    // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
     let ack_ids: Vec<Option<String>> = events
         .iter()
         .filter_map(|event| match event {
@@ -865,7 +868,7 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
             _ => None,
         })
         .collect();
-    assert_eq!(ack_ids, vec![Some("chatcmpl-good-second".to_owned())]);
+    assert_eq!(ack_ids, vec![Some("chatcmpl-empty-first".to_owned())]);
     assert_eq!(
         events
             .iter()
@@ -928,13 +931,15 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
 }
 
 #[tokio::test]
-async fn pre_delta_retry_cancels_promptly_when_cancel_signal_triggers() {
+async fn pre_delta_retry_stops_promptly_when_event_receiver_drops() {
     let secret_literal = "xai-cancel-retry-secret";
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let base_url = format!("http://{addr}/v1");
     let hit_count = Arc::new(AtomicUsize::new(0));
     let hit_count_server = Arc::clone(&hit_count);
+    let first_attempt_served = Arc::new(Notify::new());
+    let first_attempt_served_srv = Arc::clone(&first_attempt_served);
 
     let server_task = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.expect("accept");
@@ -943,10 +948,11 @@ async fn pre_delta_retry_cancels_promptly_when_cancel_signal_triggers() {
         write_http_response(
             &mut sock,
             "503 Service Unavailable",
-            &[("Retry-After", "10")],
+            &[("Retry-After", "30")],
             br#"{"error":{"code":"unavailable","message":"retry later"}}"#,
         )
         .await;
+        first_attempt_served_srv.notify_one();
     });
 
     let (handle, broker) = build_scoped_broker(
@@ -962,27 +968,118 @@ async fn pre_delta_retry_cancels_promptly_when_cancel_signal_triggers() {
         handle,
     );
 
-    let (cancel_tx, cancel_signal) = CancelSignal::channel();
-    let cancel_tx = Arc::new(cancel_tx);
-    let cancel_hook = Arc::clone(&cancel_tx);
+    let provider = XaiProvider::new(config, broker).expect("provider");
 
-    let provider = XaiProvider::new(config, broker)
-        .expect("provider")
-        .with_cancel_signal(cancel_signal)
-        .with_retry_sleep(move |_| {
-            let _sent = cancel_hook.send(true);
-            std::future::pending::<()>()
-        });
-
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
+    let wait_served = Arc::clone(&first_attempt_served);
+    let drop_task = tokio::spawn(async move {
+        wait_served.notified().await;
+        drop(rx);
+    });
     let err = provider
         .stream_turn_typed(simple_user_plan(1, "Cancel during wait", None), tx)
         .await
-        .expect_err("cancelled retry must abort");
+        .expect_err("dropping event receiver during retry wait must abort");
+    server_task.await.expect("server join");
+    drop_task.await.expect("drop join");
+
+    assert_eq!(err, XaiError::StreamReceiverClosed);
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn silent_server_timeout_never_retries_and_preserves_response_created_acknowledgement() {
+    let secret_literal = "xai-timeout-secret";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}/v1");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_count_server = Arc::clone(&hit_count);
+    let release_server = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release_server);
+
+    let server_task = tokio::spawn(async move {
+        // Turn 1: accept and stay completely silent past timeout_ms.
+        let (mut sock1, _) = listener.accept().await.expect("accept silent 1");
+        hit_count_server.fetch_add(1, Ordering::SeqCst);
+        let _ = read_http_request(&mut sock1).await;
+        release_srv.notified().await;
+        drop(sock1);
+
+        // Turn 2: send HTTP 200 + `response.created` then stay silent past timeout_ms.
+        let (mut sock2, _) = listener.accept().await.expect("accept silent 2");
+        hit_count_server.fetch_add(1, Ordering::SeqCst);
+        let _ = read_http_request(&mut sock2).await;
+        let created =
+            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-silent-ack\"}}\n\n";
+        sock2
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("headers");
+        let len_hdr = format!("{:x}\r\n", created.len());
+        sock2.write_all(len_hdr.as_bytes()).await.expect("len");
+        sock2.write_all(created).await.expect("created");
+        sock2.write_all(b"\r\n").await.expect("crlf");
+        sock2.flush().await.expect("flush");
+        release_srv.notified().await;
+        drop(sock2);
+    });
+
+    let (handle, broker) = build_scoped_broker(
+        &base_url,
+        vec!["/v1/responses".to_owned()],
+        "xai-api-key",
+        secret_literal,
+    );
+    let config = XaiConfig::new(
+        XaiRegion::Custom { base_url },
+        "grok-4",
+        ProviderAccountAffinity::new("acct-timeout").expect("acct"),
+        handle,
+    )
+    .with_dialect(XaiApiDialect::Responses)
+    .with_timeout_ms(120)
+    .with_retry_policy(RetryPolicy::default().with_max_attempts(4));
+
+    let provider = XaiProvider::new(config, broker)
+        .expect("provider")
+        .with_retry_sleep(|_| std::future::ready(()));
+
+    // Turn 1: silent before headers -> fails once with TimedOut, zero retries.
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err1 = provider
+        .stream_turn_typed(simple_user_plan(1, "Silent headers", None), tx1)
+        .await
+        .expect_err("silent server must time out without retrying");
+    release_server.notify_one();
+    assert!(matches!(err1, XaiError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+    // Turn 2: `response.created` then silent -> fails once with TimedOut AND RequestAcknowledged
+    // was delivered immediately so runtime records Acknowledged instead of DeliveryUnknown.
+    let (tx2, rx2) = mpsc::channel(16);
+    let err2 = provider
+        .stream_turn_typed(simple_user_plan(2, "Silent after created", None), tx2)
+        .await
+        .expect_err("silent stream after response.created must time out without retrying");
+    release_server.notify_one();
+    let events2 = drain_events(rx2).await;
     server_task.await.expect("server join");
 
-    assert!(matches!(err, XaiError::Broker(SdkError::Cancelled(_))));
-    assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+    assert!(matches!(err2, XaiError::Broker(SdkError::TimedOut(_))));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        events2
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::RequestAcknowledged { response_id, .. } => Some(response_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![Some("resp-silent-ack".to_owned())]
+    );
 }
 
 #[tokio::test]
@@ -1141,7 +1238,10 @@ async fn multimodal_image_ref_encodes_native_chat_and_responses_wire_payloads_ov
 
     let (tx, _rx) = mpsc::channel(16);
     let chat_turn = chat_provider
-        .stream_turn_with_options(vision_plan.clone(), ModelRequestOptions::new(), tx)
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(vision_plan.clone(), ModelRequestOptions::new()),
+            tx,
+        )
         .await
         .expect("chat vision succeeds");
     assert_eq!(chat_turn.response_id.as_deref(), Some("chatcmpl-vision"));
@@ -1161,7 +1261,10 @@ async fn multimodal_image_ref_encodes_native_chat_and_responses_wire_payloads_ov
 
     let (tx, _rx) = mpsc::channel(16);
     let responses_turn = responses_provider
-        .stream_turn_with_options(vision_plan, ModelRequestOptions::new(), tx)
+        .stream_turn_with_options(
+            ProviderRequestEnvelope::new(vision_plan, ModelRequestOptions::new()),
+            tx,
+        )
         .await
         .expect("responses vision succeeds");
     assert_eq!(responses_turn.response_id.as_deref(), Some("resp-vision"));
@@ -1243,8 +1346,11 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
         )
         .with_dialect(dialect);
 
-        // 1. Invalid MIME types rejected fail-closed even when no resolver is configured.
+        // 1. Disallowed MIME types (including `image/gif`, which xAI does not support) fail closed
+        //    when an image resolver is configured.
+        let stub_resolver = InMemoryImagePayloadResolver::new();
         for bad_mime in [
+            "image/gif",
             "image/svg+xml",
             "image/bmp",
             "application/pdf",
@@ -1261,8 +1367,12 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
                     }],
                 )],
             );
-            let err = encode_xai_request_with_options(&config, &plan, &EncodeOptions::new(1))
-                .expect_err("disallowed MIME must fail closed");
+            let err = encode_xai_request_with_options(
+                &config,
+                &plan,
+                &EncodeOptions::new(1).with_image_resolver(&stub_resolver),
+            )
+            .expect_err("disallowed MIME must fail closed");
             assert!(
                 matches!(
                     err,
@@ -1273,7 +1383,8 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
             assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
         }
 
-        // 2. Missing resolver fails closed with `MissingPayload` (mapped to `SdkError::NotFound`).
+        // 2. Without an image resolver, `ImageRef` preserves placeholder text so sessions with
+        //    historical images keep working across merge boundaries (GV-61).
         let valid_plan = make_plan(
             2,
             None,
@@ -1285,17 +1396,39 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
                 }],
             )],
         );
-        let no_resolver_err =
+        let fallback_req =
             encode_xai_request_with_options(&config, &valid_plan, &EncodeOptions::new(1))
-                .expect_err("missing image resolver must fail closed");
+                .expect("missing resolver preserves placeholder text");
+        match dialect {
+            XaiApiDialect::ChatCompletions => {
+                assert_eq!(
+                    fallback_req.body["messages"][0]["content"],
+                    json!("[image_ref: image/png blob:missing]")
+                );
+            }
+            XaiApiDialect::Responses => {
+                assert_eq!(
+                    fallback_req.body["input"][0]["content"][0],
+                    json!({
+                        "type": "input_text",
+                        "text": "[image_ref: image/png blob:missing]",
+                    })
+                );
+            }
+        }
+
+        // When a resolver IS configured and lacks the blob, it still fails closed with MissingPayload.
+        let missing_err = encode_xai_request_with_options(
+            &config,
+            &valid_plan,
+            &EncodeOptions::new(1).with_image_resolver(&stub_resolver),
+        )
+        .expect_err("missing blob in attached resolver must fail closed");
         assert!(matches!(
-            no_resolver_err,
+            missing_err,
             XaiError::ImageEncode(ImageEncodeError::MissingPayload { .. })
         ));
-        assert!(matches!(
-            SdkError::from(no_resolver_err),
-            SdkError::NotFound(_)
-        ));
+        assert!(matches!(SdkError::from(missing_err), SdkError::NotFound(_)));
 
         // 3. Oversized payload rejected fail-closed before issuing any HTTP request.
         let broker = Arc::new(CountingRejectingBroker {
@@ -1354,7 +1487,7 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
                 1,
                 vec![ContentBlock::ImageRef {
                     blob_ref: wrong_ref,
-                    media_type: "image/gif".to_owned(),
+                    media_type: "image/png".to_owned(),
                 }],
             )],
         );
@@ -1372,7 +1505,7 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_and_d
 }
 
 // ============================================================================
-// Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`)
+// `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`)
 // ============================================================================
 
 #[tokio::test]
@@ -1427,14 +1560,14 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
         XaiRegion::Custom {
             base_url: base_url.clone(),
         },
-        "grok-4",
+        "grok-3",
         ProviderAccountAffinity::new("acct-opts").expect("acct"),
         handle.clone(),
     )
     .with_max_output_tokens(2048);
     let chat_provider = XaiProvider::new(chat_config, broker.clone()).expect("chat provider");
 
-    let sampling = SamplingParams::new()
+    let chat_sampling = SamplingParams::new()
         .with_temperature(0.35)
         .expect("temperature")
         .with_top_p(0.85)
@@ -1446,18 +1579,35 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
         .with_stop_sequences(vec!["STOP".to_owned(), "END".to_owned()])
         .expect("stop_sequences");
 
-    let fast_options = ModelRequestOptions::new()
+    let responses_sampling = SamplingParams::new()
+        .with_temperature(0.35)
+        .expect("temperature")
+        .with_top_p(0.85)
+        .expect("top_p")
+        .with_top_k(40)
+        .expect("top_k")
+        .with_max_output_tokens(512)
+        .expect("max_output_tokens");
+
+    let fast_chat_options = ModelRequestOptions::new()
         .with_service_tier(ServiceTier::Fast)
         .with_cache_retention(CacheRetention::Persistent)
-        .with_sampling(sampling.clone())
+        .with_sampling(chat_sampling)
         .expect("options");
 
-    // 1. Chat Completions with explicit `ModelRequestOptions` via trait `Provider::stream_turn_with_options`.
+    let fast_responses_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Fast)
+        .with_cache_retention(CacheRetention::Persistent)
+        .with_sampling(responses_sampling)
+        .expect("options");
+
+    // 1. Chat Completions with explicit `ModelRequestOptions` on non-reasoning `grok-3`.
+    let mut grok3_plan = simple_user_plan(1, "With fast options", Some("conv-opts-key"));
+    grok3_plan.model = "grok-3".to_owned();
     let (tx, _rx) = mpsc::channel(16);
     chat_provider
         .stream_turn_with_options(
-            simple_user_plan(1, "With fast options", Some("conv-opts-key")),
-            fast_options.clone(),
+            ProviderRequestEnvelope::new(grok3_plan, fast_chat_options),
             tx,
         )
         .await
@@ -1474,10 +1624,12 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
     let (tx, _rx) = mpsc::channel(16);
     chat_provider
         .stream_turn_with_options(
-            simple_user_plan(3, "Ultra fast tier", None),
-            ModelRequestOptions::new()
-                .with_service_tier(ServiceTier::UltraFast)
-                .with_cache_retention(CacheRetention::Ephemeral),
+            ProviderRequestEnvelope::new(
+                simple_user_plan(3, "Ultra fast tier", None),
+                ModelRequestOptions::new()
+                    .with_service_tier(ServiceTier::UltraFast)
+                    .with_cache_retention(CacheRetention::Ephemeral),
+            ),
             tx,
         )
         .await
@@ -1487,8 +1639,10 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
     let (tx, _rx) = mpsc::channel(16);
     chat_provider
         .stream_turn_with_options(
-            simple_user_plan(4, "Slow tier", None),
-            ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            ProviderRequestEnvelope::new(
+                simple_user_plan(4, "Slow tier", None),
+                ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            ),
             tx,
         )
         .await
@@ -1509,8 +1663,10 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
     let (tx, _rx) = mpsc::channel(16);
     responses_provider
         .stream_turn_with_options(
-            simple_user_plan(5, "Responses with options", Some("conv-resp-opts")),
-            fast_options,
+            ProviderRequestEnvelope::new(
+                simple_user_plan(5, "Responses with options", Some("conv-resp-opts")),
+                fast_responses_options,
+            ),
             tx,
         )
         .await
@@ -1572,6 +1728,103 @@ async fn model_request_options_encode_sampling_and_service_tier_across_both_dial
             .map(String::as_str),
         Some("conv-resp-opts")
     );
+}
+
+#[test]
+fn stop_sequences_rejected_on_reasoning_models_responses_dialect_and_over_four_limit() {
+    let one_stop = ModelRequestOptions::new()
+        .with_sampling(
+            SamplingParams::new()
+                .with_stop_sequences(vec!["STOP".to_owned()])
+                .expect("valid stop"),
+        )
+        .expect("valid options");
+    let five_stops = ModelRequestOptions::new()
+        .with_sampling(
+            SamplingParams::new()
+                .with_stop_sequences(vec![
+                    "s1".to_owned(),
+                    "s2".to_owned(),
+                    "s3".to_owned(),
+                    "s4".to_owned(),
+                    "s5".to_owned(),
+                ])
+                .expect("contract permits up to 16"),
+        )
+        .expect("valid options");
+
+    // Reasoning models on Chat Completions reject `stop` as InvalidArgument.
+    for reasoning_model in ["grok-4", "grok-4-0709", "grok-3-mini", "grok-code-fast-1"] {
+        let cfg = XaiConfig::new(
+            XaiRegion::Default,
+            reasoning_model,
+            ProviderAccountAffinity::new("acct-stop-reason").expect("acct"),
+            SecretHandleId::new("xai-api-key").expect("handle"),
+        );
+        let mut plan = simple_user_plan(1, "Stop on reasoning", None);
+        plan.model = reasoning_model.to_owned();
+        let err = encode_xai_request_with_options(
+            &cfg,
+            &plan,
+            &EncodeOptions::new(1).with_model_options(&one_stop),
+        )
+        .expect_err("reasoning model must reject stop sequences");
+        assert!(
+            matches!(err, XaiError::InvalidConfig(_)),
+            "model={reasoning_model} err={err:?}"
+        );
+        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+    }
+
+    // Non-reasoning models accept up to 4 stops, and reject 5 stops as InvalidArgument.
+    for non_reasoning_model in ["grok-3", "grok-2-1212", "grok-4-fast-non-reasoning"] {
+        let cfg = XaiConfig::new(
+            XaiRegion::Default,
+            non_reasoning_model,
+            ProviderAccountAffinity::new("acct-stop-ok").expect("acct"),
+            SecretHandleId::new("xai-api-key").expect("handle"),
+        );
+        let mut plan = simple_user_plan(1, "Stop on non-reasoning", None);
+        plan.model = non_reasoning_model.to_owned();
+        let encoded = encode_xai_request_with_options(
+            &cfg,
+            &plan,
+            &EncodeOptions::new(1).with_model_options(&one_stop),
+        )
+        .expect("non-reasoning model should accept stop");
+        assert_eq!(encoded.body["stop"], json!(["STOP"]));
+
+        let err = encode_xai_request_with_options(
+            &cfg,
+            &plan,
+            &EncodeOptions::new(1).with_model_options(&five_stops),
+        )
+        .expect_err("more than 4 stops must be rejected");
+        assert!(matches!(err, XaiError::InvalidConfig(_)));
+        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+    }
+
+    // Responses dialect rejects `stop` regardless of model.
+    let resp_cfg = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-3",
+        ProviderAccountAffinity::new("acct-stop-resp").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+    .with_dialect(XaiApiDialect::Responses);
+    let mut plan = simple_user_plan(1, "Stop on responses", None);
+    plan.model = "grok-3".to_owned();
+    let resp_err = encode_xai_request_with_options(
+        &resp_cfg,
+        &plan,
+        &EncodeOptions::new(1).with_model_options(&one_stop),
+    )
+    .expect_err("Responses dialect must reject stop sequences");
+    assert!(matches!(resp_err, XaiError::InvalidConfig(_)));
+    assert!(matches!(
+        SdkError::from(resp_err),
+        SdkError::InvalidArgument(_)
+    ));
 }
 
 // ============================================================================

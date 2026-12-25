@@ -14,12 +14,13 @@ use oms_provider_support::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, wire_service_tier},
+    request::{MAX_XAI_STOP_SEQUENCES, effective_model, encode_image_ref, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
     config::XaiConfig,
     error::{MalformedCorrelationKind, XaiError},
+    model_rules::model_supports_stop,
 };
 
 /// Map a canonical [`ToolDescriptor`] to an xAI Chat Completions function tool definition.
@@ -79,11 +80,9 @@ pub(super) fn encode_chat_completions_body(
         &mut wire_messages,
     )?;
 
+    let model = effective_model(config, plan);
     let mut body = Map::new();
-    body.insert(
-        "model".to_owned(),
-        Value::String(effective_model(config, plan).to_owned()),
-    );
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
     body.insert("messages".to_owned(), Value::Array(wire_messages));
     body.insert("stream".to_owned(), Value::Bool(config.stream));
 
@@ -110,8 +109,20 @@ pub(super) fn encode_chat_completions_body(
         if let Some(top_p) = sampling.top_p() {
             body.insert("top_p".to_owned(), json!(top_p));
         }
-        if !sampling.stop_sequences().is_empty() {
-            body.insert("stop".to_owned(), json!(sampling.stop_sequences()));
+        let stop_sequences = sampling.stop_sequences();
+        if !stop_sequences.is_empty() {
+            if !model_supports_stop(model) {
+                return Err(XaiError::InvalidConfig(format!(
+                    "xAI reasoning model `{model}` does not support `stop` sequences"
+                )));
+            }
+            if stop_sequences.len() > MAX_XAI_STOP_SEQUENCES {
+                return Err(XaiError::InvalidConfig(format!(
+                    "xAI Chat Completions accepts at most {MAX_XAI_STOP_SEQUENCES} stop sequences, got {}",
+                    stop_sequences.len()
+                )));
+            }
+            body.insert("stop".to_owned(), json!(stop_sequences));
         }
         // `top_k` is validated fail-closed by `ModelRequestOptions::validate`, but omitted on the
         // wire because xAI's OpenAI-compatible Chat Completions API does not accept `top_k`.
@@ -170,7 +181,6 @@ fn encode_chat_message_slice(
                 };
 
                 let mut parts: Vec<ChatContentPart> = Vec::new();
-                let mut has_images = false;
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
                 for block in &msg.content {
@@ -185,11 +195,17 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
-                            parts.push(ChatContentPart::Image(
-                                encoded.to_openai_chat_image_url_block(),
-                            ));
-                            has_images = true;
+                            if let Some(encoded) =
+                                encode_image_ref(blob_ref, media_type, image_resolver)?
+                            {
+                                parts.push(ChatContentPart::Image(
+                                    encoded.to_openai_chat_image_url_block(),
+                                ));
+                            } else {
+                                parts.push(ChatContentPart::Text(format!(
+                                    "[image_ref: {media_type} {blob_ref}]"
+                                )));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -210,32 +226,39 @@ fn encode_chat_message_slice(
                     }
                 }
 
-                if has_images {
-                    let wire_parts: Vec<Value> = parts
-                        .into_iter()
-                        .map(|part| match part {
-                            ChatContentPart::Text(text) => {
-                                json!({ "type": "text", "text": text })
-                            }
-                            ChatContentPart::Image(image_block) => image_block,
-                        })
-                        .collect();
-                    out_messages.push(json!({
-                        "role": role_str,
-                        "content": wire_parts,
-                    }));
-                } else if !parts.is_empty() || inline_tool_results.is_empty() {
-                    let text_segments: Vec<String> = parts
-                        .into_iter()
-                        .filter_map(|part| match part {
-                            ChatContentPart::Text(text) => Some(text),
-                            ChatContentPart::Image(_) => None,
-                        })
-                        .collect();
-                    out_messages.push(json!({
-                        "role": role_str,
-                        "content": text_segments.join("\n"),
-                    }));
+                let plain_text_segments: Option<Vec<&str>> = parts
+                    .iter()
+                    .map(|part| match part {
+                        ChatContentPart::Text(text) => Some(text.as_str()),
+                        ChatContentPart::Image(_) => None,
+                    })
+                    .collect();
+
+                match plain_text_segments {
+                    None => {
+                        let wire_parts: Vec<Value> = parts
+                            .into_iter()
+                            .map(|part| match part {
+                                ChatContentPart::Text(text) => {
+                                    json!({ "type": "text", "text": text })
+                                }
+                                ChatContentPart::Image(image_block) => image_block,
+                            })
+                            .collect();
+                        out_messages.push(json!({
+                            "role": role_str,
+                            "content": wire_parts,
+                        }));
+                    }
+                    Some(text_segments)
+                        if !text_segments.is_empty() || inline_tool_results.is_empty() =>
+                    {
+                        out_messages.push(json!({
+                            "role": role_str,
+                            "content": text_segments.join("\n"),
+                        }));
+                    }
+                    Some(_) => {}
                 }
 
                 if !inline_tool_results.is_empty() {

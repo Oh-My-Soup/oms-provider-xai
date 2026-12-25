@@ -143,6 +143,7 @@ impl From<XaiError> for SdkError {
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
                 | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. }
                 | ImageEncodeError::DigestMismatch(_) => {
                     Self::InvalidArgument(image_err.to_string())
                 }

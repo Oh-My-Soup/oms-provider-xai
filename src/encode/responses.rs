@@ -126,8 +126,13 @@ pub(super) fn encode_responses_body(
         if let Some(top_p) = sampling.top_p() {
             body.insert("top_p".to_owned(), json!(top_p));
         }
-        // `top_k` and `stop_sequences` are validated fail-closed by `ModelRequestOptions::validate`,
-        // but omitted on `/v1/responses` where xAI does not accept those request fields.
+        if !sampling.stop_sequences().is_empty() {
+            return Err(XaiError::InvalidConfig(
+                "xAI Responses API does not support `stop` sequences".to_owned(),
+            ));
+        }
+        // `top_k` is validated fail-closed by `ModelRequestOptions::validate` and omitted on
+        // `/v1/responses` where xAI does not accept `top_k`.
     }
 
     if let Some(tier) = input
@@ -202,8 +207,16 @@ fn encode_responses_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            let encoded = encode_image_ref(blob_ref, media_type, image_resolver)?;
-                            content_parts.push(encoded.to_openai_responses_input_image_block());
+                            if let Some(encoded) =
+                                encode_image_ref(blob_ref, media_type, image_resolver)?
+                            {
+                                content_parts.push(encoded.to_openai_responses_input_image_block());
+                            } else {
+                                content_parts.push(json!({
+                                    "type": "input_text",
+                                    "text": format!("[image_ref: {media_type} {blob_ref}]"),
+                                }));
+                            }
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,

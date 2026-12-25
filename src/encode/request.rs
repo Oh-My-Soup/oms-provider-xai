@@ -7,9 +7,9 @@ use oms_contracts::{
     ReplayCompatibilityKey, ServiceTier,
 };
 use oms_provider_support::{
-    EncodedImageBlock, ImageEncodeError, ImagePayloadResolver, full_history_call_ids,
-    native_call_ids, resolve_and_encode_image_ref, resolve_request_contributions,
-    validate_image_media_type,
+    AllowedImageMime, EncodedImageBlock, ImageEncodeError, ImagePayloadResolver,
+    full_history_call_ids, native_call_ids, resolve_and_encode_image_ref,
+    resolve_request_contributions, scrub_error_label, validate_image_media_type,
 };
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     /// Optional resolver for multimodal [`oms_contracts::ContentBlock::ImageRef`] payloads.
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
-    /// Optional Wave 0 model request options (sampling parameters, service tier, cache retention).
+    /// Optional model request options (sampling parameters, service tier, cache retention).
     pub model_options: Option<&'a ModelRequestOptions>,
     /// Send the full history even if the plan has a valid continuation.
     pub force_full_history_fallback: bool,
@@ -69,7 +69,7 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Attach Wave 0 [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
+    /// Attach [`ModelRequestOptions`] (`SamplingParams`, `ServiceTier`, `CacheRetention`).
     pub const fn with_model_options(mut self, model_options: &'a ModelRequestOptions) -> Self {
         self.model_options = Some(model_options);
         self
@@ -81,29 +81,40 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Validate and resolve a canonical [`oms_contracts::ContentBlock::ImageRef`] fail-closed.
+/// Maximum number of `stop` sequences accepted by xAI Chat Completions.
+pub const MAX_XAI_STOP_SEQUENCES: usize = 4;
+
+/// Resolve and encode a canonical [`oms_contracts::ContentBlock::ImageRef`] when an
+/// [`ImagePayloadResolver`] is attached, returning `Ok(None)` when no resolver is configured so
+/// callers preserve placeholder text across merge boundaries (RFC-0003 GV-61).
 ///
-/// Validates `media_type` against the strict raster MIME allowlist before checking resolver
-/// availability so disallowed media types always fail with [`ImageEncodeError::UnsupportedMediaType`].
-/// When no [`ImagePayloadResolver`] is configured, fails closed with
-/// [`ImageEncodeError::MissingPayload`].
+/// When a resolver is present, validates `media_type` against xAI's supported raster types
+/// (`image/png`, `image/jpeg`, `image/webp`; rejecting `image/gif` and non-raster types) before
+/// reading payload bytes.
 pub(super) fn encode_image_ref(
     blob_ref: &BlobRef,
     media_type: &str,
     image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<EncodedImageBlock, XaiError> {
-    let _ = validate_image_media_type(media_type)?;
+) -> Result<Option<EncodedImageBlock>, XaiError> {
     let Some(resolver) = image_resolver else {
-        return Err(XaiError::ImageEncode(ImageEncodeError::MissingPayload {
-            blob_ref: blob_ref.clone(),
-        }));
+        return Ok(None);
     };
-    Ok(resolve_and_encode_image_ref(
+    match validate_image_media_type(media_type)? {
+        AllowedImageMime::Png | AllowedImageMime::Jpeg | AllowedImageMime::Webp => {}
+        AllowedImageMime::Gif => {
+            return Err(XaiError::ImageEncode(
+                ImageEncodeError::UnsupportedMediaType {
+                    media_type: scrub_error_label(media_type),
+                },
+            ));
+        }
+    }
+    Ok(Some(resolve_and_encode_image_ref(
         blob_ref, media_type, resolver, None,
-    )?)
+    )?))
 }
 
-/// Map a Wave 0 [`ServiceTier`] hint to xAI's native `service_tier` wire token.
+/// Map a [`ServiceTier`] hint to xAI's native `service_tier` wire token.
 ///
 /// xAI supports `"priority"` (for [`ServiceTier::Fast`] / [`ServiceTier::UltraFast`]) and
 /// standard `"default"` serving (omitted for [`ServiceTier::Default`] / [`ServiceTier::Slow`]).
