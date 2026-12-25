@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use oms_contracts::{
     BlobRef, ContentBlock, ContentDigest, Continuation, ExecutionOwner, ModuleId,
     PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, TokenUsage, ToolCallSpec,
+    ProviderItemId, ProviderTurnResult, ReplayAttachment, ReplayMode, ToolCallSpec,
 };
 use oms_provider_support::{
     ReplayPayloadStore,
@@ -37,47 +37,6 @@ pub(crate) struct StagedTurnOutcome {
 }
 
 impl StagedTurnOutcome {
-    /// Fold token usage from earlier discarded empty-completion retry attempts into the committed
-    /// turn result and terminal events so total billed token usage is preserved across retries.
-    pub(crate) fn add_prior_usage(&mut self, prior: TokenUsage) {
-        if prior == TokenUsage::default() {
-            return;
-        }
-        let total = &mut self.outcome.turn.usage;
-        total.input_tokens = total.input_tokens.saturating_add(prior.input_tokens);
-        total.output_tokens = total.output_tokens.saturating_add(prior.output_tokens);
-        total.cached_input_tokens = total
-            .cached_input_tokens
-            .saturating_add(prior.cached_input_tokens);
-        total.reasoning_tokens = total
-            .reasoning_tokens
-            .saturating_add(prior.reasoning_tokens);
-        let updated_usage = *total;
-
-        let mut updated_usage_event = false;
-        for event in &mut self.terminal_events {
-            match event {
-                ProviderEvent::UsageUpdate(usage) => {
-                    *usage = updated_usage;
-                    updated_usage_event = true;
-                }
-                ProviderEvent::Completed(turn) => {
-                    turn.usage = updated_usage;
-                }
-                _ => {}
-            }
-        }
-        if !updated_usage_event {
-            let insert_at = self
-                .terminal_events
-                .iter()
-                .position(|event| matches!(event, ProviderEvent::Completed(_)))
-                .unwrap_or(self.terminal_events.len());
-            self.terminal_events
-                .insert(insert_at, ProviderEvent::UsageUpdate(updated_usage));
-        }
-    }
-
     /// Persist any staged replay payload and emit all staged and terminal events in order.
     pub(crate) async fn commit(
         self,
@@ -157,6 +116,7 @@ pub(super) fn finalize_xai_turn_staged(
             outcome: XaiTurnOutcome {
                 turn,
                 citations: acc.citations,
+                discarded_empty_usage: None,
                 replay_payload: None,
             },
             pending_replay_blob: None,
@@ -197,6 +157,7 @@ pub(super) fn finalize_xai_turn_staged(
             outcome: XaiTurnOutcome {
                 turn,
                 citations: acc.citations,
+                discarded_empty_usage: None,
                 replay_payload: None,
             },
             pending_replay_blob: None,
@@ -356,6 +317,7 @@ pub(super) fn finalize_xai_turn_staged(
         outcome: XaiTurnOutcome {
             turn,
             citations,
+            discarded_empty_usage: None,
             replay_payload,
         },
         pending_replay_blob,

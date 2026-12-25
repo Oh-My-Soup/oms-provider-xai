@@ -11,11 +11,13 @@ pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 
 mod chat;
 mod continuation;
+mod images;
 mod request;
 mod responses;
 mod tool_results;
 
 pub use chat::encode_chat_tool_descriptor;
+pub use images::{XAI_MAX_REQUEST_IMAGE_BASE64_BYTES, XAI_MAX_REQUEST_IMAGES};
 pub use request::{
     EncodeOptions, EncodedXaiRequest, FallbackReason, MAX_XAI_STOP_SEQUENCES,
     RequestReplayStrategy, build_xai_headers, compute_projection_digest, effective_model,

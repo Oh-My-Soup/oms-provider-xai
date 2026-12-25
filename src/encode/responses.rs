@@ -8,13 +8,14 @@ use oms_contracts::{
     ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, ResolvedContributions, encode_tool_outcome, extract_host_call_order,
-    join_instructions, scrub_error_label, turn_local_position,
+    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
+    scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{effective_model, encode_image_ref, image_placeholder_text, wire_service_tier},
+    images::RequestImages,
+    request::{effective_model, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
@@ -39,7 +40,6 @@ pub(super) struct ResponsesInput<'a> {
     /// Index of the first message to send.
     pub(super) delta_start: usize,
     pub(super) contributions: &'a ResolvedContributions,
-    pub(super) image_resolver: Option<&'a dyn ImagePayloadResolver>,
     pub(super) model_options: Option<&'a ModelRequestOptions>,
 }
 
@@ -48,6 +48,7 @@ pub(super) fn encode_responses_body(
     plan: &ProviderRequestPlan,
     input: &ResponsesInput<'_>,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
+    mut images: RequestImages,
 ) -> Result<Value, XaiError> {
     // xAI treats `developer` as `system`, so memory has the `user` role. Turn-local memory goes
     // after the earlier exchanges, next to the user message of the turn.
@@ -74,16 +75,18 @@ pub(super) fn encode_responses_body(
         .unwrap_or((new, &[]));
     encode_responses_message_slice(
         earlier,
+        known.len(),
         call_id_by_logical,
-        input.image_resolver,
+        &mut images,
         last_call_order(known),
         &mut input_items,
     )?;
     input_items.extend(input.contributions.turn_local.iter().map(user_message));
     encode_responses_message_slice(
         current,
+        known.len() + earlier.len(),
         call_id_by_logical,
-        input.image_resolver,
+        &mut images,
         last_call_order(earlier),
         &mut input_items,
     )?;
@@ -177,8 +180,9 @@ fn last_call_order(messages: &[CanonicalMessage]) -> Vec<(LogicalCallId, Option<
 
 fn encode_responses_message_slice(
     messages: &[CanonicalMessage],
+    first_message: usize,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    images: &mut RequestImages,
     mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)>,
     out_items: &mut Vec<Value>,
 ) -> Result<(), XaiError> {
@@ -197,7 +201,7 @@ fn encode_responses_message_slice(
                 let mut content_parts: Vec<Value> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             content_parts.push(json!({ "type": "input_text", "text": text }));
@@ -209,9 +213,7 @@ fn encode_responses_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            if let Some(encoded) =
-                                encode_image_ref(blob_ref, media_type, image_resolver)?
-                            {
+                            if let Some(encoded) = images.take(first_message + idx, block_idx) {
                                 content_parts.push(encoded.to_openai_responses_input_image_block());
                             } else {
                                 content_parts.push(json!({

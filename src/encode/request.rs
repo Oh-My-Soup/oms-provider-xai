@@ -7,9 +7,8 @@ use oms_contracts::{
     ReplayCompatibilityKey, ServiceTier,
 };
 use oms_provider_support::{
-    AllowedImageMime, EncodedImageBlock, ImageEncodeError, ImagePayloadResolver,
-    full_history_call_ids, native_call_ids, resolve_and_encode_image_ref,
-    resolve_request_contributions, scrub_error_label, validate_image_media_type,
+    ImagePayloadResolver, full_history_call_ids, native_call_ids, resolve_request_contributions,
+    scrub_error_label,
 };
 use oms_sdk::ContributionResolver;
 use serde_json::{Value, json};
@@ -17,6 +16,7 @@ use serde_json::{Value, json};
 use super::{
     chat::encode_chat_completions_body,
     continuation::{ContinuationEval, evaluate_continuation},
+    images::RequestImages,
     responses::{ResponsesInput, encode_responses_body},
 };
 use crate::{
@@ -91,44 +91,6 @@ pub(super) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> St
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
     format!("[image_ref: {clean_mime} {blob_ref}]")
-}
-
-/// Resolve and encode a canonical [`oms_contracts::ContentBlock::ImageRef`] when an
-/// [`ImagePayloadResolver`] is attached, degrading missing payloads, unsupported media types
-/// (including `image/gif` and non-raster types), empty payloads, and oversized payloads (>20 MiB)
-/// to `Ok(None)` so callers emit an explicit `[image_ref: ...]` text placeholder instead of
-/// wedging subsequent turns of the session.
-///
-/// Integrity failures ([`ImageEncodeError::NotContentAddressed`] and
-/// [`ImageEncodeError::DigestMismatch`]) remain fail-closed errors (`CS-34`).
-pub(super) fn encode_image_ref(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-) -> Result<Option<EncodedImageBlock>, XaiError> {
-    let Some(resolver) = image_resolver else {
-        return Ok(None);
-    };
-    match validate_image_media_type(media_type) {
-        Ok(AllowedImageMime::Png | AllowedImageMime::Jpeg | AllowedImageMime::Webp) => {}
-        Ok(AllowedImageMime::Gif) | Err(ImageEncodeError::UnsupportedMediaType { .. }) => {
-            return Ok(None);
-        }
-        Err(other) => return Err(XaiError::ImageEncode(other)),
-    }
-    match resolve_and_encode_image_ref(blob_ref, media_type, resolver, None) {
-        Ok(encoded) => Ok(Some(encoded)),
-        Err(
-            ImageEncodeError::UnsupportedMediaType { .. }
-            | ImageEncodeError::MissingPayload { .. }
-            | ImageEncodeError::EmptyPayload { .. }
-            | ImageEncodeError::PayloadTooLarge { .. },
-        ) => Ok(None),
-        Err(
-            err @ (ImageEncodeError::NotContentAddressed { .. }
-            | ImageEncodeError::DigestMismatch(_)),
-        ) => Err(XaiError::ImageEncode(err)),
-    }
 }
 
 /// Map a [`ServiceTier`] hint to xAI's native `service_tier` wire token.
@@ -386,13 +348,14 @@ pub fn encode_xai_request_with_options(
         delivered_injection_ids,
     )?;
 
+    let images = RequestImages::resolve(&plan.messages, delta_start, options.image_resolver)?;
     let body = match config.dialect {
         XaiApiDialect::ChatCompletions => encode_chat_completions_body(
             config,
             plan,
             &contributions,
             &call_id_by_logical,
-            options.image_resolver,
+            images,
             options.model_options,
         )?,
         XaiApiDialect::Responses => encode_responses_body(
@@ -402,10 +365,10 @@ pub fn encode_xai_request_with_options(
                 previous_response_id,
                 delta_start,
                 contributions: &contributions,
-                image_resolver: options.image_resolver,
                 model_options: options.model_options,
             },
             &call_id_by_logical,
+            images,
         )?,
     };
 

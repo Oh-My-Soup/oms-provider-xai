@@ -30,8 +30,9 @@
 //! - **Native Multimodal `ImageRef` Wire Encoding**: Resolves and base64-encodes supported
 //!   raster images (`image/png`, `image/jpeg`, `image/webp`) into `image_url` (Chat Completions) /
 //!   `input_image` (Responses) wire blocks when an [`ImagePayloadResolver`] is configured,
-//!   degrading missing, unsupported-MIME, empty, and oversized (>20 MiB) images to `[image_ref: ...]`
-//!   placeholder text while failing closed on digest mismatches and non-content-addressed refs.
+//!   degrading images that are missing, empty, of an unsupported type or over the size and count
+//!   limits of a request to `[image_ref: ...]` placeholder text. With a resolver and a supported
+//!   type, digest mismatches and non-content-addressed refs fail closed.
 //! - **`ModelRequestOptions`**: Implements [`oms_sdk::Provider::stream_turn_with_options`]
 //!   mapping supported `SamplingParams` (`temperature`, `top_p`, `max_tokens`/`max_output_tokens`,
 //!   `top_k` on Responses, and up to 4 `stop` sequences on non-reasoning Chat Completions models)
@@ -61,9 +62,10 @@ pub use encode::{
     ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedXaiRequest, FallbackReason,
     ImageDetail, ImageEncodeError, ImagePayloadLookup, ImagePayloadResolver,
     InMemoryContributionResolver, InMemoryImagePayloadResolver, MAX_XAI_STOP_SEQUENCES,
-    RequestReplayStrategy, build_xai_headers, compute_projection_digest, effective_model,
-    encode_chat_tool_descriptor, encode_responses_tool_descriptor, encode_tool_outcome,
-    encode_xai_request, encode_xai_request_with_options, validate_authorization_domain,
+    RequestReplayStrategy, XAI_MAX_REQUEST_IMAGE_BASE64_BYTES, XAI_MAX_REQUEST_IMAGES,
+    build_xai_headers, compute_projection_digest, effective_model, encode_chat_tool_descriptor,
+    encode_responses_tool_descriptor, encode_tool_outcome, encode_xai_request,
+    encode_xai_request_with_options, validate_authorization_domain,
 };
 pub use error::{MalformedCorrelationKind, XaiError};
 pub use model_rules::{ModelCapabilities, model_family, model_supports_stop};

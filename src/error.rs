@@ -234,6 +234,10 @@ fn is_xai_context_overflow(code: Option<&str>, message: &str) -> bool {
     if code_matches {
         return true;
     }
+    // A throttled request is worth a retry, also when its message is about a token limit.
+    if xai_provider_error_status_and_retryable(code, "").0 == 429 {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     // Rate-limit throttling errors ("tokens per min" / "rate limit") are not context overflows.
     if lower.contains("tokens per min") || lower.contains("rate limit") {
@@ -252,7 +256,7 @@ fn is_xai_context_overflow(code: Option<&str>, message: &str) -> bool {
 
 fn xai_provider_error_status_and_retryable(code: Option<&str>, message: &str) -> (u16, bool) {
     if let Some(raw) = code.map(str::trim).filter(|text| !text.is_empty()) {
-        if let Ok(status) = raw.parse::<u16>() {
+        if let Ok(status @ 400..=599) = raw.parse::<u16>() {
             return (status, is_retryable_http_status(status));
         }
         match raw.to_ascii_lowercase().as_str() {

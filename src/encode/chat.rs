@@ -8,16 +8,14 @@ use oms_contracts::{
     ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, ResolvedContributions, encode_tool_outcome, extract_host_call_order,
-    join_instructions, scrub_error_label, turn_local_position,
+    ResolvedContributions, encode_tool_outcome, extract_host_call_order, join_instructions,
+    scrub_error_label, turn_local_position,
 };
 use serde_json::{Map, Value, json};
 
 use super::{
-    request::{
-        MAX_XAI_STOP_SEQUENCES, effective_model, encode_image_ref, image_placeholder_text,
-        wire_service_tier,
-    },
+    images::RequestImages,
+    request::{MAX_XAI_STOP_SEQUENCES, effective_model, image_placeholder_text, wire_service_tier},
     tool_results::order_native_tool_results,
 };
 use crate::{
@@ -43,7 +41,7 @@ pub(super) fn encode_chat_completions_body(
     plan: &ProviderRequestPlan,
     contributions: &ResolvedContributions,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    mut images: RequestImages,
     model_options: Option<&ModelRequestOptions>,
 ) -> Result<Value, XaiError> {
     let mut wire_messages: Vec<Value> = Vec::new();
@@ -69,17 +67,19 @@ pub(super) fn encode_chat_completions_body(
         .unwrap_or((&plan.messages, &[]));
     encode_chat_message_slice(
         earlier,
+        0,
         config.strip_thinking_history,
         call_id_by_logical,
-        image_resolver,
+        &mut images,
         &mut wire_messages,
     )?;
     wire_messages.extend(contributions.turn_local.iter().map(user_message));
     encode_chat_message_slice(
         current,
+        earlier.len(),
         config.strip_thinking_history,
         call_id_by_logical,
-        image_resolver,
+        &mut images,
         &mut wire_messages,
     )?;
 
@@ -180,9 +180,10 @@ enum ChatContentPart {
 
 fn encode_chat_message_slice(
     messages: &[CanonicalMessage],
+    first_message: usize,
     strip_thinking_history: bool,
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
+    images: &mut RequestImages,
     out_messages: &mut Vec<Value>,
 ) -> Result<(), XaiError> {
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
@@ -200,7 +201,7 @@ fn encode_chat_message_slice(
                 let mut parts: Vec<ChatContentPart> = Vec::new();
                 let mut inline_tool_results: Vec<&ToolResultBlock> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             parts.push(ChatContentPart::Text(text.clone()));
@@ -212,9 +213,7 @@ fn encode_chat_message_slice(
                             blob_ref,
                             media_type,
                         } => {
-                            if let Some(encoded) =
-                                encode_image_ref(blob_ref, media_type, image_resolver)?
-                            {
+                            if let Some(encoded) = images.take(first_message + idx, block_idx) {
                                 parts.push(ChatContentPart::Image(
                                     encoded.to_openai_chat_image_url_block(),
                                 ));

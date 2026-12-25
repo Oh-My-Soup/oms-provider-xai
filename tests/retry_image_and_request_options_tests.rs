@@ -6,8 +6,8 @@
 //!   in-stream (`response.failed`, SSE `error`) rejections
 //! - Shared `EventGate` + `TurnAckTracker` immediate `RequestAcknowledged` delivery and
 //!   deduplication across retries
-//! - Safe empty-completion retry via `is_benign_empty_completion` accumulating discarded token
-//!   usage without duplicate events or orphan replay store writes
+//! - Safe empty-completion retry via `is_benign_empty_completion` that reports discarded token
+//!   usage apart from the usage of the reply, without duplicate events or orphan replay store writes
 //! - Native multimodal `ImageRef` wire encoding (`image_url` / `input_image`), graceful
 //!   placeholder degradation for missing/unsupported-MIME/empty/oversized images, and fail-closed
 //!   digest-mismatch / non-content-addressed validation
@@ -864,13 +864,18 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
         "discarded empty attempt must not persist an orphan replay blob"
     );
     assert!(replay_store.contains(&outcome.turn.replay_attachments[0].payload_ref));
-    // Discarded empty attempt (10 prompt, 0 completion) + winning attempt (10 prompt, 4 completion).
-    assert_eq!(outcome.turn.usage.input_tokens, 20);
+    // The usage of the winning attempt is the current context. The empty reply is reported apart.
+    assert_eq!(outcome.turn.usage.input_tokens, 10);
     assert_eq!(outcome.turn.usage.output_tokens, 4);
+    let discarded = outcome
+        .discarded_empty_usage
+        .expect("the empty reply had usage");
+    assert_eq!(discarded.input_tokens, 10);
+    assert_eq!(discarded.output_tokens, 0);
     assert!(events.iter().any(|event| matches!(
         event,
         ProviderEvent::UsageUpdate(usage)
-            if usage.input_tokens == 20 && usage.output_tokens == 4
+            if usage.input_tokens == 10 && usage.output_tokens == 4
     )));
 
     // First attempt emits RequestAcknowledged immediately; retry suppresses duplicate ack.
@@ -932,8 +937,7 @@ async fn benign_empty_completion_retries_pre_delta_without_duplicate_events_or_o
         exhausted_turn.response_id.as_deref(),
         Some("chatcmpl-exhaust-b")
     );
-    // Discarded attempt 1 (8 prompt) + final exhausted attempt 2 (8 prompt), zero double-counting.
-    assert_eq!(exhausted_turn.usage.input_tokens, 16);
+    assert_eq!(exhausted_turn.usage.input_tokens, 8);
     assert_eq!(exhausted_turn.usage.output_tokens, 0);
     assert_eq!(
         exhausted_events
@@ -2416,4 +2420,42 @@ async fn pre_response_connection_lost_retries_and_recovers_while_timed_out_fails
         .expect_err("TimedOut must fail immediately without retry");
     assert!(matches!(err, XaiError::Broker(SdkError::TimedOut(_))));
     assert_eq!(timeout_broker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_retry_delay_of_a_broker_rejection_is_honored() {
+    let throttled = || {
+        Err(SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(Duration::from_secs(17)),
+            context_overflow: false,
+            message: "slow down".to_owned(),
+        })
+    };
+    let broker = Arc::new(ScriptedOutcomeBroker::new(vec![throttled(), throttled()]));
+    let config = XaiConfig::new(
+        XaiRegion::Default,
+        "grok-4",
+        ProviderAccountAffinity::new("acct-throttled").expect("acct"),
+        SecretHandleId::new("xai-api-key").expect("handle"),
+    )
+    .with_retry_policy(RetryPolicy::default().with_max_attempts(2));
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&delays);
+    let provider = XaiProvider::new(config, broker)
+        .expect("provider")
+        .with_retry_sleep(move |delay| {
+            recorded.lock().expect("lock").push(delay);
+            std::future::ready(())
+        });
+
+    let (tx, _rx) = mpsc::channel(8);
+    provider
+        .stream_turn_typed(simple_user_plan(1, "wait", None), tx)
+        .await
+        .expect_err("both requests are refused");
+    let delays = delays.lock().expect("lock");
+    assert_eq!(delays.len(), 1);
+    assert!(delays[0] >= Duration::from_secs(17), "{delays:?}");
 }
