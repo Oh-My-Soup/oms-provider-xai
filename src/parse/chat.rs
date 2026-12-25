@@ -84,11 +84,12 @@ pub(super) async fn ingest_chat_chunk(
             if let Some(citations) = choice.get("citations") {
                 acc.ingest_citations_value(citations);
             }
+            // xAI documents `end_turn`, like null, as the value of a chunk that is not the last.
             if let Some(fr) = choice
                 .get("finish_reason")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|text| !text.is_empty())
+                .filter(|text| !matches!(*text, "" | "end_turn"))
             {
                 acc.finish_reason_raw = Some(fr.to_owned());
             }
